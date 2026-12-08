@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1e1b4b"/><stop offset=".55" stop-color="#5b21b6"/><stop offset="1" stop-color="#be185d"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".42" r=".5">
+      <stop offset="0" stop-color="#a5b4fc" stop-opacity=".55"/><stop offset="1" stop-color="#a5b4fc" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arrow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e0e7ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <circle cx="128" cy="112" r="110" fill="url(#glow)"/>
+  <!-- orbit -->
+  <ellipse cx="128" cy="128" rx="96" ry="34" transform="rotate(-18 128 128)" fill="none" stroke="#ffffff" stroke-opacity=".38" stroke-width="7"/>
+  <!-- lifting chevron -->
+  <path d="M128 42 L190 122 Q194 128 187 131 L156 131 L156 176 Q156 184 148 184 L108 184 Q100 184 100 176 L100 131 L69 131 Q62 128 66 122 Z" fill="url(#arrow)"/>
+  <!-- lift trails -->
+  <rect x="104" y="196" width="48" height="9" rx="4.5" fill="#ffffff" fill-opacity=".55"/>
+  <rect x="114" y="213" width="28" height="8" rx="4" fill="#ffffff" fill-opacity=".3"/>
+  <!-- front half of the orbit passes in front of the arrow -->
+  <path d="M32 128 A96 34 0 0 0 224 128" transform="rotate(-18 128 128)" fill="none" stroke="#ffffff" stroke-opacity=".85" stroke-width="7" stroke-linecap="round"/>
+  <!-- sparkles -->
+  <path d="M196 44 l4 10 10 4 -10 4 -4 10 -4 -10 -10 -4 10 -4z" fill="#ffffff" fill-opacity=".85"/>
+  <path d="M52 70 l2.5 6 6 2.5 -6 2.5 -2.5 6 -2.5 -6 -6 -2.5 6 -2.5z" fill="#ffffff" fill-opacity=".6"/>
+  <!-- two accounts on the orbit: Gemini blue, Claude orange -->
+  <circle cx="44" cy="150" r="15" fill="#3b82f6" stroke="#ffffff" stroke-width="5"/>
+  <circle cx="214" cy="96" r="15" fill="#f59e0b" stroke="#ffffff" stroke-width="5"/>
+</svg>

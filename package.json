@@ -1,0 +1,154 @@
+{
+  "name": "account-switcher-for-antigravity",
+  "displayName": "Account Switcher for Antigravity",
+  "description": "Switch between Google Antigravity (agy) accounts in one click and see the active account's Gemini / Claude quota in the sidebar (Windows).",
+  "version": "0.1.3",
+  "publisher": "peacekang",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lucher777/account-switcher-for-antigravity.git"
+  },
+  "homepage": "https://github.com/lucher777/account-switcher-for-antigravity#readme",
+  "bugs": {
+    "url": "https://github.com/lucher777/account-switcher-for-antigravity/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agyAccounts",
+          "title": "Account Switcher",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "agyAccounts": [
+        {
+          "id": "agyAccounts.view",
+          "name": "Accounts",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "agyAccounts.saveCurrent",
+        "title": "Account Switcher: Save current account",
+        "icon": "$(add)"
+      },
+      {
+        "command": "agyAccounts.switch",
+        "title": "Account Switcher: Switch account",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "agyAccounts.use",
+        "title": "Use this account",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "agyAccounts.remove",
+        "title": "Remove",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "agyAccounts.rename",
+        "title": "Rename"
+      },
+      {
+        "command": "agyAccounts.refresh",
+        "title": "Account Switcher: Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agyAccounts.showLog",
+        "title": "Account Switcher: Show log"
+      },
+      {
+        "command": "agyAccounts.addAccount",
+        "title": "Account Switcher: Add an account (log in)",
+        "icon": "$(sign-in)"
+      },
+      {
+        "command": "agyAccounts.cancelAdd",
+        "title": "Account Switcher: Cancel log in"
+      }
+    ],
+    "menus": {
+      "view/title": []
+    },
+    "configuration": {
+      "title": "Account Switcher for Antigravity",
+      "properties": {
+        "agyAccounts.afterSwitch": {
+          "type": "string",
+          "enum": [
+            "restartBackend",
+            "reloadWindow",
+            "none"
+          ],
+          "default": "restartBackend",
+          "description": "What to do after the credential is swapped. restartBackend: kill only this window's agy.exe so the official extension respawns it. reloadWindow: reload this window. none: only write the credential (use this to test whether agy re-reads it by itself)."
+        },
+        "agyAccounts.autoSaveLive": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically save whichever account is signed in (on startup, window focus and refresh) if it is not saved yet."
+        },
+        "agyAccounts.refreshMinutes": {
+          "type": "number",
+          "default": 60,
+          "minimum": 0,
+          "description": "Automatically refresh the quota of all accounts every N minutes (default 60); 0 = off."
+        },
+        "agyAccounts.loginMethod": {
+          "type": "string",
+          "enum": [
+            "terminal",
+            "agy",
+            "agycode",
+            "oauth"
+          ],
+          "default": "terminal",
+          "description": "terminal (default): signs in with the bundled agy-use.ps1 -Add in a hidden terminal (command-line agy; reliably saves the new account). agy: sign-in through the editor's agy backend (may not save). agycode / oauth: experimental."
+        },
+        "agyAccounts.statusFile": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path of a token-free JSON snapshot of every account (quota windows, active account) for your own scripts. Empty = off."
+        },
+        "agyAccounts.showDispatch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show a Dispatch toggle on each account card to mark whether external automation/batch scripts may pick this account (writes the dispatch flag to index.json and agyAccounts.statusFile; turning it off keeps manual switching intact)."
+        }
+      }
+    }
+  },
+  "icon": "media/logo.png",
+  "keywords": [
+    "antigravity",
+    "agy",
+    "account",
+    "switcher",
+    "quota",
+    "gemini",
+    "claude"
+  ],
+  "galleryBanner": {
+    "color": "#312e81",
+    "theme": "dark"
+  }
+}
