@@ -90,10 +90,20 @@
       .filter((r) => r.grp)
       .sort((a, b) => rank(a.grp, ['Gemini', 'Claude']) - rank(b.grp, ['Gemini', 'Claude']) || rank(a.kind, ['5h', 'weekly']) - rank(b.kind, ['5h', 'weekly']));
   }
+  // Remaining fraction of the healthiest model group (each group's remaining is its tightest window).
+  // An account only reads 100% used when every group (e.g. both Gemini and Claude) is exhausted.
   const worstOf = (q) => {
     if (!q) return null;
-    const r = windowRows(q);
-    return r.length ? Math.min(...r.map((x) => (x.reset && new Date(x.reset).getTime() <= Date.now() ? 1 : x.remaining))) : null;
+    const rows = windowRows(q);
+    if (!rows.length) return null;
+    const byGroup = new Map();
+    const now = Date.now();
+    for (const x of rows) {
+      const rem = x.reset && new Date(x.reset).getTime() <= now ? 1 : x.remaining;
+      const prev = byGroup.get(x.grp);
+      byGroup.set(x.grp, prev === undefined ? rem : Math.min(prev, rem));
+    }
+    return Math.max(...byGroup.values());
   };
 
   /** "今天 18:30" / "明天 05:00" / "10月13日 17:23" */

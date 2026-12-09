@@ -2,7 +2,7 @@
   "name": "account-switcher-for-antigravity",
   "displayName": "Account Switcher for Antigravity",
   "description": "Switch between Google Antigravity (agy) accounts in one click and see the active account's Gemini / Claude quota in the sidebar (Windows).",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "peacekang",
   "license": "MIT",
   "repository": {

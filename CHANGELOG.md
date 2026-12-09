@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4
+
+- Fixed the corner usage percentage (`% used`) and same-tier sorting: now computes each model group's peak usage (`Gemini` / `Claude`) first and takes the lowest among groups, so an account only reads `100% used` when every group is exhausted.
+
 ## 0.1.3
 
 - Rebuilt **Check all** and per-card refresh to query Google Code Assist concurrently (5-way parallelism, 15s request timeouts, zero model quota consumed) with live `Checking X/Y` progress feedback.

@@ -23,7 +23,7 @@ Save several Google Antigravity (agy) accounts on Windows, switch between them i
   - **Claude**: 5-hour window and 7-day window.
 - One line per window: progress bar, percentage used, and time until reset (e.g. `4h12m`, `5d3h`). Hover to see the exact reset time.
 - Bars are colour-coded: green = plenty left, amber = running low, red = used up. When a window has passed its reset time, the row shows `reset`.
-- The large number in the card's corner is the highest usage among that account's windows, so nearly exhausted accounts stand out.
+- The large number in the card's corner shows the peak usage of the healthiest model group (each group takes its tightest window, then the account takes the most available group—so `100%` only appears when both Gemini and Claude are exhausted).
 - Quota is read live from the local agy for the **active** account, and refreshed directly from Google using each saved account's own token for **inactive** accounts, so you can compare remaining Gemini / Claude quota across all accounts side by side.
 
 **3. Account health check**
@@ -120,7 +120,7 @@ Type `Account Switcher` in the Command Palette (`Ctrl+Shift+P`): save current ac
   - **Claude**：5 小时窗口、7 天窗口。
 - 每个窗口一行：进度条、已用百分比、距离重置的时间（如 `4h12m`、`5d3h`）；鼠标悬停可看完整的重置时刻。
 - 进度条按剩余量变色：绿色充足、黄色偏少、红色用完。窗口已到重置时间时显示 `reset`。
-- 卡片右上角的大数字是该账号几个窗口里用得最多的那个百分比，方便一眼找出快用完的号。
+- 卡片右上角的大数字取各模型组（Gemini / Claude）中仍有可用额度的那一组的使用率（每组先取各自最紧的窗口，再在组间取最宽松的组），只有当 Gemini 和 Claude 全部耗尽时才显示 `100%`。
 - 额度面板同时展示所有已保存账号：**当前账号**通过编辑器本地 agy 实时读取，**其他账号**使用各自保存的令牌直连刷新，方便横向对比每个号的 Gemini / Claude 剩余额度。
 
 **3. 账号状态与额度检查**
