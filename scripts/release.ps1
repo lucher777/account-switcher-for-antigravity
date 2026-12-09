@@ -98,6 +98,10 @@ try {
 
   if ($PublishMarketplace) {
     Write-Host "Publishing $vsixName to VS Code Marketplace ..." -ForegroundColor Cyan
+    $vscePatFile = 'F:\Gitee2026\ai\credentials\vsce_pat.txt'
+    if (-not $env:VSCE_PAT -and (Test-Path $vscePatFile)) {
+      $env:VSCE_PAT = (Get-Content -LiteralPath $vscePatFile -Raw -Encoding utf8).Trim()
+    }
     & npx --yes @vscode/vsce publish --packagePath $vsixPath
     if ($LASTEXITCODE -ne 0) { throw "vsce publish failed (exit $LASTEXITCODE)" }
     Write-Host "Published to VS Code Marketplace." -ForegroundColor Green
@@ -105,6 +109,10 @@ try {
 
   if ($PublishOpenVsx) {
     Write-Host "Publishing $vsixName to Open VSX ..." -ForegroundColor Cyan
+    $ovsxPatFile = 'F:\Gitee2026\ai\credentials\openvsx_token.txt'
+    if (-not $env:OVSX_PAT -and (Test-Path $ovsxPatFile)) {
+      $env:OVSX_PAT = (Get-Content -LiteralPath $ovsxPatFile -Raw -Encoding utf8).Trim()
+    }
     & npx --yes ovsx publish $vsixPath
     if ($LASTEXITCODE -ne 0) { throw "ovsx publish failed (exit $LASTEXITCODE)" }
     Write-Host "Published to Open VSX." -ForegroundColor Green
