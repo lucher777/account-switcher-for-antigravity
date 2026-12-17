@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5
+
+- Fixed the corner headline (`% 7d used`) and same-tier sorting to strictly prioritize **Gemini 7d (weekly)** quota instead of picking the lower-usage Claude pool; Claude bars remain visible below as detail without overriding the headline or order.
+- Added focus-aware smart auto-refresh: active account refreshes every **5 minutes** (`agyAccounts.liveRefreshMinutes`) and all accounts refresh every **15 minutes** (`agyAccounts.refreshMinutes`) only while this window is focused (no multi-window duplication), plus automatic refresh on panel open, window focus, and right after a quota window passes its reset time. Changing refresh intervals now applies immediately without reloading VS Code.
+- Unified the VS Code status bar and tooltip to display Gemini 7d used percentage (`7d XX%`) with reset-time expiry handling and clean `Gemini` / `Claude` grouped rows (filtering out raw model entries).
+- Enriched `agyAccounts.statusFile` with explicit `gemini` / `claude` window summaries (`geminiWeeklyRemaining`, `gemini5hRemaining`) and Gemini-scoped `minRemaining`.
+
 ## 0.1.4
 
 - Fixed the corner usage percentage (`% used`) and same-tier sorting: now computes each model group's peak usage (`Gemini` / `Claude`) first and takes the lowest among groups, so an account only reads `100% used` when every group is exhausted.

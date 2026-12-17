@@ -90,21 +90,25 @@
       .filter((r) => r.grp)
       .sort((a, b) => rank(a.grp, ['Gemini', 'Claude']) - rank(b.grp, ['Gemini', 'Claude']) || rank(a.kind, ['5h', 'weekly']) - rank(b.kind, ['5h', 'weekly']));
   }
-  // Remaining fraction of the healthiest model group (each group's remaining is its tightest window).
-  // An account only reads 100% used when every group (e.g. both Gemini and Claude) is exhausted.
-  const worstOf = (q) => {
+  // Effective remaining fraction of a row (resets to 1 once reset time has passed).
+  const effectiveRem = (r, now = Date.now()) => (r.reset && new Date(r.reset).getTime() <= now ? 1 : r.remaining);
+
+  /** Pick a specific Gemini window ('weekly' or '5h') with expiry applied. */
+  function geminiWindow(q, kind, now = Date.now()) {
     if (!q) return null;
-    const rows = windowRows(q);
-    if (!rows.length) return null;
-    const byGroup = new Map();
-    const now = Date.now();
-    for (const x of rows) {
-      const rem = x.reset && new Date(x.reset).getTime() <= now ? 1 : x.remaining;
-      const prev = byGroup.get(x.grp);
-      byGroup.set(x.grp, prev === undefined ? rem : Math.min(prev, rem));
-    }
-    return Math.max(...byGroup.values());
-  };
+    const hit = windowRows(q).find((r) => r.grp === 'Gemini' && r.kind === kind);
+    return hit ? { ...hit, remaining: effectiveRem(hit, now) } : null;
+  }
+
+  // Headline quota strictly prioritizes Gemini 7d (weekly), falling back only to Gemini 5h if 7d is absent.
+  // Claude rows remain visible below but never override the card headline or account sorting.
+  function headlineOf(q, now = Date.now()) {
+    const d7 = geminiWindow(q, 'weekly', now);
+    if (d7) return { remaining: d7.remaining, unit: '7d used', label: 'Gemini 7d' };
+    const h5 = geminiWindow(q, '5h', now);
+    if (h5) return { remaining: h5.remaining, unit: '5h used', label: 'Gemini 5h' };
+    return null;
+  }
 
   /** "今天 18:30" / "明天 05:00" / "10月13日 17:23" */
   function clock(iso) {
@@ -225,7 +229,7 @@
     const node = el('article', `account${a.active ? ' active' : ''}${showDispatch() && !a.dispatch ? ' paused' : ''}${switching ? ' switching' : ''}`);
     node.style.setProperty('--hue', hueOf(a.email));
     const q = a.quota;
-    const worst = worstOf(q);
+    const headline = headlineOf(q);
 
     const head = el('div', 'head');
     head.append(el('div', 'avatar', iconOf(a.email)));
@@ -248,8 +252,14 @@
     if (tags.childNodes.length) who.append(tags);
     head.append(who);
     const big = el('div', 'big');
-    big.append(el('div', `pct ${severity(worst)}`, worst === null ? '—' : `${Math.round((1 - worst) * 100)}%`));
-    if (worst !== null) big.append(el('div', 'unit', 'used'));
+    if (headline) {
+      const usedPct = Math.round((1 - headline.remaining) * 100);
+      big.append(el('div', `pct ${severity(headline.remaining)}`, `${usedPct}%`));
+      big.append(el('div', 'unit', headline.unit));
+      big.title = `${headline.label}: ${usedPct}% used`;
+    } else {
+      big.append(el('div', 'pct unknown', '—'));
+    }
     head.append(big);
     node.append(head);
 
@@ -292,8 +302,12 @@
       const ta = tierRank(a), tb = tierRank(b);
       if (ta !== tb) return ta - tb;
       if (showDispatch() && a.dispatch !== b.dispatch) return a.dispatch ? -1 : 1;
-      const ra = worstOf(a.quota), rb = worstOf(b.quota);
-      return (rb === null ? -1 : rb) - (ra === null ? -1 : ra) || a.label.localeCompare(b.label);
+      const now = Date.now();
+      const ad7 = geminiWindow(a.quota, 'weekly', now), bd7 = geminiWindow(b.quota, 'weekly', now);
+      const ah5 = geminiWindow(a.quota, '5h', now), bh5 = geminiWindow(b.quota, '5h', now);
+      return (bd7 ? bd7.remaining : -1) - (ad7 ? ad7.remaining : -1)
+        || (bh5 ? bh5.remaining : -1) - (ah5 ? ah5.remaining : -1)
+        || a.label.localeCompare(b.label);
     });
     renderSummary(accounts);
     list.replaceChildren(...accounts.map(card));
@@ -311,8 +325,15 @@
     add.disabled = !!state.switching;
     add.textContent = state.adding ? 'Cancel' : '＋ Add account';
     add.classList.toggle('cancel', !!state.adding);
-    const mins = typeof state.refreshMinutes === 'number' ? state.refreshMinutes : 60;
-    foot.textContent = mins > 0 ? `Auto-refresh: all accounts · ${mins} min` : 'Auto-refresh: off';
+    const liveMins = typeof state.liveRefreshMinutes === 'number' ? state.liveRefreshMinutes : 5;
+    const allMins = typeof state.refreshMinutes === 'number' ? state.refreshMinutes : 15;
+    const parts = [];
+    if (liveMins > 0) parts.push(`active ${liveMins}m`);
+    if (allMins > 0) parts.push(`all ${allMins}m`);
+    foot.textContent = parts.length ? `Auto-refresh: ${parts.join(' · ')}` : 'Auto-refresh: off';
+    foot.title = parts.length
+      ? 'Runs only while this window is focused; also refreshes when opening the panel or after a quota window resets.'
+      : 'Automatic refresh is disabled in settings.';
   }
 
   document.querySelectorAll('.toolbar [data-action]').forEach((b) => b.addEventListener('click', () => {

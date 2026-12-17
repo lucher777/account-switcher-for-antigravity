@@ -8,7 +8,6 @@ const oauth = require('./oauth');
 const cloud = require('./cloud');
 
 const QUOTA_KEY = 'agyAccounts.quota.v1';
-const pct = (f) => (typeof f === 'number' ? `${Math.round(f * 100)}%` : '?');
 function ago(ms) {
   const m = Math.round((Date.now() - ms) / 60000);
   return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
@@ -19,7 +18,6 @@ function until(iso) {
   if (m <= 0) return 'resets now';
   return m < 60 ? `resets in ${m}m` : m < 1440 ? `resets in ${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}` : `resets in ${Math.floor(m / 1440)}d ${Math.round((m % 1440) / 60)}h`;
 }
-const minRemaining = (q) => { const v = (q.buckets || []).map((b) => b.remaining).filter((x) => typeof x === 'number'); return v.length ? Math.min(...v) : undefined; };
 
 const INDEX_KEY = 'agyAccounts.index.v1';
 const SECRET_PREFIX = 'agyAccounts.blob.';
@@ -262,7 +260,12 @@ class Panel {
     wv.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.app.ctx.extensionUri, 'media')] };
     wv.html = this.html(wv);
     wv.onDidReceiveMessage((m) => this.onMessage(m));
-    view.onDidChangeVisibility(() => { if (view.visible) this.refresh(); });
+    view.onDidChangeVisibility(() => {
+      if (view.visible) {
+        this.refresh();
+        this.app.onFocusOrVisible('panel');
+      }
+    });
     this.refresh();
   }
   html(wv) {
@@ -289,8 +292,7 @@ class Panel {
     const list = a.store.list();
     const liveSaved = list.some((x) => x.email === a.liveEmail);
     const cfg = vscode.workspace.getConfiguration('agyAccounts');
-    const ri = cfg.inspect('refreshMinutes') || {};
-    const refreshMinutes = ri.workspaceFolderValue ?? ri.workspaceValue ?? ri.globalValue ?? 60;
+    const { liveMinutes, allMinutes } = a.getRefreshConfig();
     return {
       liveEmail: a.liveEmail || null,
       unsaved: a.liveEmail && !liveSaved && !a.store.isDismissed(a.liveEmail) ? a.liveEmail : null,
@@ -301,7 +303,8 @@ class Panel {
       checkProgress: a.checkProgress || null,
       adding: !!a.adding,
       showDispatch: !!cfg.get('showDispatch', false),
-      refreshMinutes,
+      liveRefreshMinutes: liveMinutes,
+      refreshMinutes: allMinutes,
       accounts: list.map((x) => ({ email: x.email, label: x.label, active: x.email === a.liveEmail, dispatch: x.dispatch !== false, quota: a.quotas[x.email] || null, health: a.health[x.email] || null })),
     };
   }
@@ -359,11 +362,113 @@ class App {
     this.othersBusy = false;
     this._checkAllPromise = null;
     this.checkProgress = null;
+    this.lastOthersRefreshAt = 0;
+    this._liveTimer = null;
+    this._allTimer = null;
+    this._resetTimer = null;
+    this._resetAttempted = new Map();
     this.tree = new Panel(this);
     this.switchingTo = null;
     this.adding = false;
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
     this.status.command = 'agyAccounts.switch';
+  }
+
+  getRefreshConfig() {
+    const cfg = vscode.workspace.getConfiguration('agyAccounts');
+    const pick = (key, def) => {
+      const i = cfg.inspect(key) || {};
+      const v = i.workspaceFolderValue ?? i.workspaceValue ?? i.globalValue;
+      return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : def;
+    };
+    return { liveMinutes: pick('liveRefreshMinutes', 5), allMinutes: pick('refreshMinutes', 15) };
+  }
+
+  clearRefreshTimers() {
+    if (this._liveTimer) { clearInterval(this._liveTimer); this._liveTimer = null; }
+    if (this._allTimer) { clearInterval(this._allTimer); this._allTimer = null; }
+    if (this._resetTimer) { clearTimeout(this._resetTimer); this._resetTimer = null; }
+  }
+
+  /** Set up focus-aware background refresh timers (safe to call again on settings change). */
+  setupAutoRefresh() {
+    if (this._liveTimer) { clearInterval(this._liveTimer); this._liveTimer = null; }
+    if (this._allTimer) { clearInterval(this._allTimer); this._allTimer = null; }
+    const { liveMinutes, allMinutes } = this.getRefreshConfig();
+    log(`auto refresh: active=${liveMinutes}m all=${allMinutes}m (focused window only)`);
+    if (liveMinutes > 0) {
+      this._liveTimer = setInterval(() => {
+        if (!vscode.window.state.focused || this.busy || this.adding || this._checkAllPromise) return;
+        this.syncLive().then(() => this.refreshActiveIfStale(30000));
+      }, Math.max(1, liveMinutes) * 60000);
+    }
+    if (allMinutes > 0) {
+      this._allTimer = setInterval(() => {
+        if (!vscode.window.state.focused || this.busy || this.adding || this._checkAllPromise) return;
+        this.syncLive().then(() => this.refreshQuota()).then(() => this.refreshOthers());
+      }, Math.max(1, allMinutes) * 60000);
+    }
+    this.scheduleResetRefresh();
+  }
+
+  /** Refresh the active account if its cached reading is older than minAgeMs. */
+  async refreshActiveIfStale(minAgeMs = 60000) {
+    if (!this.liveEmail || this.busy || this.adding || this.quotaBusy || this._checkAllPromise) return;
+    const q = this.quotas[this.liveEmail];
+    if (!q || !q.fetchedAt || Date.now() - q.fetchedAt >= minAgeMs) {
+      await this.refreshQuota({ retries: 1 });
+    }
+  }
+
+  /** Refresh stale readings when the user returns to this window or opens the Accounts panel. */
+  onFocusOrVisible(reason) {
+    if (this.busy || this.adding || this._checkAllPromise) return;
+    const { liveMinutes, allMinutes } = this.getRefreshConfig();
+    if (liveMinutes > 0) {
+      this.refreshActiveIfStale(60000).catch((e) => log(`onFocusOrVisible(${reason}) active failed: ${e.message}`));
+    }
+    const panelVisible = !!(this.tree && this.tree.view && this.tree.view.visible);
+    if (allMinutes > 0 && panelVisible) {
+      const cooldownMs = Math.min(5, Math.max(1, allMinutes)) * 60000;
+      if (Date.now() - this.lastOthersRefreshAt >= cooldownMs) {
+        this.refreshOthers().catch((e) => log(`onFocusOrVisible(${reason}) others failed: ${e.message}`));
+      }
+    }
+    this.scheduleResetRefresh();
+  }
+
+  /** Schedule a single-account refresh ~5s after the earliest quota window resetTime passes. */
+  scheduleResetRefresh() {
+    if (this._resetTimer) { clearTimeout(this._resetTimer); this._resetTimer = null; }
+    const { liveMinutes, allMinutes } = this.getRefreshConfig();
+    if (liveMinutes <= 0 && allMinutes <= 0) return;
+    const now = Date.now();
+    let best = null;
+    for (const a of this.store.list()) {
+      const q = this.quotas[a.email];
+      if (!q || !Array.isArray(q.buckets)) continue;
+      const fetchedAt = q.fetchedAt || 0;
+      for (const b of q.buckets) {
+        if (!b || b.kind !== 'window' || !b.resetTime || !quota.shortGroup(b.group)) continue;
+        const ts = Date.parse(b.resetTime);
+        if (!Number.isFinite(ts)) continue;
+        // Skip already-refreshed past resets or already-attempted resets to avoid retry loops
+        if (ts <= now && (fetchedAt >= ts || this._resetAttempted.get(a.email) === b.resetTime)) continue;
+        if (!best || ts < best.ts) best = { email: a.email, resetTime: b.resetTime, ts };
+      }
+    }
+    if (!best) return;
+    // Cap timeout to 6h (avoids 32-bit timer overflow on multi-day windows; re-evaluated on next tick/focus)
+    const delayMs = Math.min(6 * 3600000, Math.max(5000, best.ts - now + 5000));
+    this._resetTimer = setTimeout(async () => {
+      this._resetTimer = null;
+      if (!vscode.window.state.focused || this.busy || this.adding || this._checkAllPromise) return;
+      if (Date.now() < best.ts) { this.scheduleResetRefresh(); return; }
+      this._resetAttempted.set(best.email, best.resetTime);
+      log(`reset-timer: refreshing ${best.email} after window reset (${best.resetTime})`);
+      try { await this.refreshOne(best.email); } catch (e) { log(`reset-timer failed: ${e.message}`); }
+      this.scheduleResetRefresh();
+    }, delayMs);
   }
 
   /** Optional token-free snapshot for external scripts (setting agyAccounts.statusFile; empty = off). */
@@ -377,14 +482,24 @@ class App {
     const file = si.workspaceFolderValue ?? si.workspaceValue ?? si.globalValue ?? '';
     if (!file) return;
     try {
+      const now = Date.now();
       const accounts = this.store.list().map((a) => {
         const q = this.quotas[a.email];
         const windows = q ? (q.buckets || []).filter((b) => b.kind === 'window').map((b) => ({ window: b.window, group: b.group, remaining: b.remaining, resetTime: b.resetTime })) : [];
-        const rem = windows.map((w) => w.remaining).filter((x) => typeof x === 'number');
+        const sum = q ? quota.summarizeWindows(q, now) : null;
+        const gemRem = sum ? [sum.gemini.d7, sum.gemini.h5].filter(Boolean).map((w) => w.remaining) : [];
+        const fallbackRem = windows.map((w) => (w.resetTime && new Date(w.resetTime).getTime() <= now ? 1 : w.remaining)).filter((x) => typeof x === 'number');
+        const rem = gemRem.length ? gemRem : fallbackRem;
         return {
           email: a.email, label: a.label, active: a.email === this.liveEmail, dispatch: a.dispatch !== false,
           home: fsx.existsSync(homeTokenFile(a.email)) ? path.join(HOMES_DIR, a.email) : null,
-          tier: q && q.tier, windows, health: this.health[a.email] ? { ok: !!this.health[a.email].ok, reason: this.health[a.email].reason || null, testedAt: this.health[a.email].at ? new Date(this.health[a.email].at).toISOString() : null } : null, minRemaining: rem.length ? Math.min(...rem) : null,
+          tier: q && q.tier, windows,
+          gemini: sum ? sum.gemini : null,
+          claude: sum ? sum.claude : null,
+          geminiWeeklyRemaining: sum && sum.gemini.d7 ? sum.gemini.d7.remaining : null,
+          gemini5hRemaining: sum && sum.gemini.h5 ? sum.gemini.h5.remaining : null,
+          health: this.health[a.email] ? { ok: !!this.health[a.email].ok, reason: this.health[a.email].reason || null, testedAt: this.health[a.email].at ? new Date(this.health[a.email].at).toISOString() : null } : null,
+          minRemaining: rem.length ? Math.min(...rem) : null,
           fetchedAt: q && q.fetchedAt ? new Date(q.fetchedAt).toISOString() : null, via: q && q.via, error: q && q.summaryError,
         };
       });
@@ -441,9 +556,21 @@ class App {
 
   renderStatus() {
     const q = this.liveEmail && this.quotas[this.liveEmail];
-    const mr = q && minRemaining(q);
-    this.status.text = `$(account) ${this.liveEmail || 'Antigravity: not signed in'}${mr !== undefined ? ` · ${pct(mr)}` : ''}`;
-    this.status.tooltip = q ? new vscode.MarkdownString(['**Switch Antigravity account**', '', ...q.buckets.map((b) => `- ${b.name}: ${pct(b.remaining)} ${until(b.resetTime)}`), '', `_updated ${ago(q.fetchedAt)}_`].join('\n')) : 'Switch Antigravity account';
+    const sum = q ? quota.summarizeWindows(q) : null;
+    const hl = sum && sum.headline;
+    this.status.text = `$(account) ${this.liveEmail || 'Antigravity: not signed in'}${hl ? ` · ${hl.label} ${hl.usedPct}%` : ''}`;
+    if (q && sum && sum.rows.length) {
+      const lines = ['**Switch Antigravity account**', ''];
+      for (const r of sum.rows) {
+        const wLabel = r.kind === 'weekly' ? '7d' : r.kind;
+        const resetTxt = r.resetTime ? (r.expired ? 'reset' : until(r.resetTime)) : '';
+        lines.push(`- ${r.grp} ${wLabel}: ${r.usedPct}% used${resetTxt ? ' · ' + resetTxt : ''}`);
+      }
+      if (q.fetchedAt) lines.push('', `_updated ${ago(q.fetchedAt)}_`);
+      this.status.tooltip = new vscode.MarkdownString(lines.join('\n'));
+    } else {
+      this.status.tooltip = 'Switch Antigravity account';
+    }
     this.status.show();
   }
 
@@ -482,7 +609,7 @@ class App {
         }
       }
     } finally { this.quotaBusy = false; }
-    this.renderStatus(); this.tree.refresh();
+    this.renderStatus(); this.tree.refresh(); this.scheduleResetRefresh();
   }
 
   /** Own Google OAuth with an account chooser. Saves the account only; the live credential is untouched. */
@@ -910,6 +1037,7 @@ class App {
         });
         await this.ctx.globalState.update(QUOTA_KEY, this.quotas);
         await this.ctx.globalState.update(HEALTH_KEY, this.health);
+        this.lastOthersRefreshAt = Date.now();
         log(`checkAll: finished ${freshList.length} account(s) in ${Date.now() - t0}ms`);
       } finally {
         for (const k of Object.keys(this.health)) delete this.health[k].testing;
@@ -917,6 +1045,7 @@ class App {
         this._checkAllPromise = null;
         this.renderStatus();
         this.tree.refresh();
+        this.scheduleResetRefresh();
       }
     })();
     this._checkAllPromise = run;
@@ -940,9 +1069,10 @@ class App {
         await this.cloudQuota(a.email, { forceTier: false, updateHealth: true, persist: false });
         this.tree.refresh();
       });
+      this.lastOthersRefreshAt = Date.now();
       await this.ctx.globalState.update(QUOTA_KEY, this.quotas);
       await this.ctx.globalState.update(HEALTH_KEY, this.health);
-    } finally { this.othersBusy = false; this.tree.refresh(); }
+    } finally { this.othersBusy = false; this.tree.refresh(); this.scheduleResetRefresh(); }
   }
 
   /**
@@ -1059,7 +1189,7 @@ function activate(ctx) {
     return;
   }
   const app = new App(ctx);
-  ctx.subscriptions.push(app.status, { dispose: () => app.bridge.dispose() });
+  ctx.subscriptions.push(app.status, { dispose: () => { app.clearRefreshTimers(); app.bridge.dispose(); } });
 
   const emailOf = (arg) => (arg && arg.accountEmail) || undefined;
   const reg = (id, fn) => ctx.subscriptions.push(vscode.commands.registerCommand(id, fn));
@@ -1084,29 +1214,31 @@ function activate(ctx) {
     if (label && label.trim()) { await app.store.rename(e, label.trim()); app.tree.refresh(); }
   });
 
-  ctx.subscriptions.push(vscode.window.onDidChangeWindowState((s) => { if (s.focused && !app.busy && !app.adding) app.syncLive({ autoSave: vscode.workspace.getConfiguration('agyAccounts').get('autoSaveLive', true) }); }));
+  ctx.subscriptions.push(vscode.window.onDidChangeWindowState((s) => {
+    if (s.focused && !app.busy && !app.adding) {
+      app.syncLive({ autoSave: vscode.workspace.getConfiguration('agyAccounts').get('autoSaveLive', true) })
+        .then(() => app.onFocusOrVisible('focus'));
+    }
+  }));
   ctx.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
-    if (e.affectsConfiguration('agyAccounts.showDispatch') || e.affectsConfiguration('agyAccounts.refreshMinutes')) app.tree.refresh();
+    if (e.affectsConfiguration('agyAccounts.liveRefreshMinutes') || e.affectsConfiguration('agyAccounts.refreshMinutes')) {
+      app.setupAutoRefresh();
+      app.tree.refresh();
+    } else if (e.affectsConfiguration('agyAccounts.showDispatch')) {
+      app.tree.refresh();
+    }
     if (e.affectsConfiguration('agyAccounts.statusFile')) app.scheduleStatus();
   }));
 
   app.renderStatus();
   const auto = vscode.workspace.getConfiguration('agyAccounts').get('autoSaveLive', true);
-  // Low-traffic policy: automatic checks only ask the local (official) agy about the account in use.
-  // Other accounts are queried with their own tokens only when the user clicks refresh.
   // seed each account's status from its latest agy run, so accounts that need verification show up right away
   for (const a of app.store.list()) {
     if (!app.health[a.email]) { const h = readHealthFromLog(a.email); if (!/^(No run log|没有运行记录)$/.test(h.reason || '')) app.health[a.email] = { ...h, ok: !h.reason }; }
   }
   app.store.migrateAll().catch((e) => log('migrateAll failed: ' + e.message))
     .then(() => app.syncLive({ autoSave: auto })).then(() => app.refreshQuota({ retries: 8 })).then(() => app.refreshOthers());
-  const ri = vscode.workspace.getConfiguration('agyAccounts').inspect('refreshMinutes') || {};
-  const mins = ri.workspaceFolderValue ?? ri.workspaceValue ?? ri.globalValue ?? 60;   // ignore stale registered defaults
-  log(`auto refresh: every ${mins} min, all accounts`);
-  if (mins > 0) {
-    const t = setInterval(() => { if (!app.busy) app.syncLive().then(() => app.refreshQuota()).then(() => app.refreshOthers()); }, Math.max(1, mins) * 60000);
-    ctx.subscriptions.push({ dispose: () => clearInterval(t) });
-  }
+  app.setupAutoRefresh();
   // keep the live token valid so a terminal agy never has to refresh it at start-up
   setTimeout(() => app.keepLiveFresh(), 20000);
   const fresh = setInterval(() => app.keepLiveFresh(), 10 * 60000);

@@ -23,7 +23,7 @@ Save several Google Antigravity (agy) accounts on Windows, switch between them i
   - **Claude**: 5-hour window and 7-day window.
 - One line per window: progress bar, percentage used, and time until reset (e.g. `4h12m`, `5d3h`). Hover to see the exact reset time.
 - Bars are colour-coded: green = plenty left, amber = running low, red = used up. When a window has passed its reset time, the row shows `reset`.
-- The large number in the card's corner shows the peak usage of the healthiest model group (each group takes its tightest window, then the account takes the most available group—so `100%` only appears when both Gemini and Claude are exhausted).
+- The large number in the card's corner always tracks the **Gemini 7d (weekly)** usage percentage (falling back to Gemini 5h only if no weekly window exists), and same-tier accounts sort by Gemini 7d remaining quota first. Claude windows stay visible below for reference without overriding the corner headline or account order.
 - Quota is read live from the local agy for the **active** account, and refreshed directly from Google using each saved account's own token for **inactive** accounts, so you can compare remaining Gemini / Claude quota across all accounts side by side.
 
 **3. Account health check**
@@ -31,7 +31,8 @@ Save several Google Antigravity (agy) accounts on Windows, switch between them i
 - Results appear as tags: **✓ OK**, **Verification needed** (with a **Verify** button that opens Google's verification page), **Region unavailable**, **Sign in again**, and so on.
 
 **4. Automatic refresh**
-- The active account is synced when the panel opens and when the window regains focus; all accounts' quotas refresh periodically (every 60 minutes by default).
+- Focus-aware auto-refresh: while the window is focused, the **active** account refreshes every **5 minutes** (`agyAccounts.liveRefreshMinutes`) and **all accounts** refresh every **15 minutes** (`agyAccounts.refreshMinutes`), avoiding duplicate traffic across multiple windows or idle sessions.
+- Event-triggered refresh: returning to the window or opening the Accounts panel automatically refreshes stale readings (active >60s, others >5m), and a single account refreshes automatically right after any of its quota windows crosses its reset time.
 - The active account's sign-in token is renewed in the background ahead of expiry so command-line `agy` stays signed in.
 
 **5. Dispatch toggle (for automation & multi-account scripts)**
@@ -75,7 +76,8 @@ Save several Google Antigravity (agy) accounts on Windows, switch between them i
 |---|---|---|
 | `agyAccounts.afterSwitch` | `restartBackend` | After switching: `restartBackend` restarts only this window's agy backend; `reloadWindow` reloads the window; `none` only writes the credential. |
 | `agyAccounts.autoSaveLive` | `true` | Automatically save the signed-in account if it is not saved yet. |
-| `agyAccounts.refreshMinutes` | `60` | Refresh the quota every N minutes; `0` turns it off. |
+| `agyAccounts.liveRefreshMinutes` | `5` | Refresh the active account's quota every N minutes while this window is focused; `0` turns it off. |
+| `agyAccounts.refreshMinutes` | `15` | Refresh the quota of all accounts every N minutes while this window is focused; `0` turns it off. |
 | `agyAccounts.loginMethod` | `terminal` | How new accounts sign in; keep the default unless troubleshooting. |
 | `agyAccounts.statusFile` | empty (off) | Optional path of a token-free JSON snapshot of every account's quota, for your own scripts. |
 | `agyAccounts.showDispatch` | `false` | Show a Dispatch toggle on each account card (updates `dispatch` in `index.json` for external scripts). |
@@ -120,7 +122,7 @@ Type `Account Switcher` in the Command Palette (`Ctrl+Shift+P`): save current ac
   - **Claude**：5 小时窗口、7 天窗口。
 - 每个窗口一行：进度条、已用百分比、距离重置的时间（如 `4h12m`、`5d3h`）；鼠标悬停可看完整的重置时刻。
 - 进度条按剩余量变色：绿色充足、黄色偏少、红色用完。窗口已到重置时间时显示 `reset`。
-- 卡片右上角的大数字取各模型组（Gemini / Claude）中仍有可用额度的那一组的使用率（每组先取各自最紧的窗口，再在组间取最宽松的组），只有当 Gemini 和 Claude 全部耗尽时才显示 `100%`。
+- 卡片右上角的大数字固定显示 **Gemini 7d（周额度）已用百分比**（仅在没有周窗口时退回 Gemini 5h），同档位账号也优先按 Gemini 7d 剩余额度排序；下方的 Claude 进度条仅作明细展示，不再覆盖右上角主指标或影响排序。
 - 额度面板同时展示所有已保存账号：**当前账号**通过编辑器本地 agy 实时读取，**其他账号**使用各自保存的令牌直连刷新，方便横向对比每个号的 Gemini / Claude 剩余额度。
 
 **3. 账号状态与额度检查**
@@ -128,7 +130,8 @@ Type `Account Switcher` in the Command Palette (`Ctrl+Shift+P`): save current ac
 - 结果以标签显示：**✓ OK**（可用）、**Verification needed**（需验证账号，附 **Verify** 按钮直接打开对应账号的 Google 验证页）、**Region unavailable**（地区不可用）、**Sign in again**（登录已过期）等。
 
 **4. 自动刷新**
-- 打开面板、切回窗口时自动同步当前账号；默认每 60 分钟并发刷新一次所有账号额度。
+- 分层准实时刷新（仅当前聚焦窗口执行，多开窗口不翻倍）：**当前活跃账号**默认每 **5 分钟**静默刷新（`agyAccounts.liveRefreshMinutes`），**全部账号**默认每 **15 分钟**并发刷新（`agyAccounts.refreshMinutes`）；修改设置即时生效，无需重启编辑器。
+- 事件即时补刷：切回窗口或展开面板时若读数已过期（当前号 >60 秒、其他号 >5 分钟）自动补刷；任意账号的窗口刚跨过重置时间（`resetTime`）时自动延迟 5 秒单独补刷该号。
 - 当前账号的登录令牌会在后台提前续期，命令行里的 `agy` 也能保持登录。
 
 **5. Dispatch（派发开关，供自动化 / 多账号调度脚本使用）**
@@ -172,7 +175,8 @@ Type `Account Switcher` in the Command Palette (`Ctrl+Shift+P`): save current ac
 |---|---|---|
 | `agyAccounts.afterSwitch` | `restartBackend` | 切换后做什么：`restartBackend` 只重启本窗口的 agy 后台；`reloadWindow` 重新加载窗口；`none` 只写入凭据。 |
 | `agyAccounts.autoSaveLive` | `true` | 自动保存当前登录、但还没保存的账号。 |
-| `agyAccounts.refreshMinutes` | `60` | 每隔多少分钟自动刷新额度；`0` 为关闭。 |
+| `agyAccounts.liveRefreshMinutes` | `5` | 仅当前窗口聚焦时，每隔 N 分钟静默刷新当前活跃账号额度；`0` 为关闭。 |
+| `agyAccounts.refreshMinutes` | `15` | 仅当前窗口聚焦时，每隔 N 分钟并发刷新全部账号额度；`0` 为关闭。 |
 | `agyAccounts.loginMethod` | `terminal` | 添加账号的登录方式，一般保持默认。 |
 | `agyAccounts.statusFile` | 空（关闭） | 可选：把各账号额度（不含令牌）写成 JSON 文件，供自己的脚本读取。 |
 | `agyAccounts.showDispatch` | `false` | 可选：在每张账号卡片底部显示 Dispatch 开关（同步更新 `index.json` 的 `dispatch` 字段）。 |

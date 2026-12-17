@@ -45,10 +45,11 @@ const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 
 function bucket(b, group) {
   if (!b || typeof b !== 'object') return undefined;
+  const id = str(b.bucketId) || '';
   return {
-    name: str(b.displayName) || str(b.bucketId) || 'quota',
+    name: str(b.displayName) || id || 'quota',
     // flat buckets may come without a group name; "3p-*" ids are the shared Claude / GPT limits
-    group: group || str(b.groupDisplayName) || (/^3p-/i.test(str(b.bucketId) || '') ? 'Claude and GPT models' : undefined),
+    group: group || str(b.groupDisplayName) || (/^3p-/i.test(id) ? 'Claude and GPT models' : /^(gemini|5h|weekly|default)/i.test(id) ? 'Gemini Models' : undefined),
     window: str(b.window),
     remaining: typeof b.remainingFraction === 'number' ? b.remainingFraction : undefined,
     resetTime: toIso(b.resetTime),
@@ -133,6 +134,34 @@ function parseSummary(res) {
 // 2 windows for Pro Trial, 4 windows with Claude/GPT for paid Pro / Ultra).
 const hasGroup = (bs, re) => (bs || []).some((b) => b.kind === 'window' && re.test(b.group || ''));
 const complete = (bs) => hasGroup(bs, /^gemini models?$/i);
+const shortGroup = (g) => (/claude|gpt/i.test(g || '') ? 'Claude' : /^gemini models?$/i.test((g || '').trim()) ? 'Gemini' : '');
+
+/** Normalized Gemini / Claude window summary with reset-time expiry applied; headline strictly prioritizes Gemini 7d. */
+function summarizeWindows(q, now = Date.now()) {
+  const empty = { gemini: { h5: null, d7: null }, claude: { h5: null, d7: null }, rows: [], headline: null };
+  if (!q || !Array.isArray(q.buckets)) return empty;
+  const rank = (v, list) => { const i = list.indexOf(v); return i < 0 ? list.length : i; };
+  const rows = q.buckets
+    .filter((b) => b && b.kind === 'window' && typeof b.remaining === 'number')
+    .map((b) => {
+      const grp = shortGroup(b.group);
+      const expired = !!(b.resetTime && new Date(b.resetTime).getTime() <= now);
+      const remaining = expired ? 1 : b.remaining;
+      return { grp, kind: b.window, remaining, usedPct: Math.round((1 - remaining) * 100), resetTime: b.resetTime, expired };
+    })
+    .filter((r) => r.grp)
+    .sort((a, b) => rank(a.grp, ['Gemini', 'Claude']) - rank(b.grp, ['Gemini', 'Claude']) || rank(a.kind, ['5h', 'weekly']) - rank(b.kind, ['5h', 'weekly']));
+
+  const pick = (grp, kind) => rows.find((r) => r.grp === grp && r.kind === kind) || null;
+  const gemini = { h5: pick('Gemini', '5h'), d7: pick('Gemini', 'weekly') };
+  const claude = { h5: pick('Claude', '5h'), d7: pick('Claude', 'weekly') };
+  const headline = gemini.d7
+    ? { ...gemini.d7, label: '7d', unit: '7d used' }
+    : gemini.h5
+      ? { ...gemini.h5, label: '5h', unit: '5h used' }
+      : null;
+  return { gemini, claude, rows, headline };
+}
 
 // A plan name is short ("Google AI Pro", "g1-pro-tier"); Google's explanatory prose is not.
 function cleanTier(t) {
@@ -140,4 +169,4 @@ function cleanTier(t) {
   return t && t.length <= 40 && !/[.,]/.test(t) ? t : undefined;
 }
 
-module.exports = { locate, fetchQuota, login, parseSummary, cleanTier, complete };
+module.exports = { locate, fetchQuota, login, parseSummary, cleanTier, complete, shortGroup, summarizeWindows };

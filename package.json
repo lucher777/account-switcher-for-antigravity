@@ -2,7 +2,7 @@
   "name": "account-switcher-for-antigravity",
   "displayName": "Account Switcher for Antigravity",
   "description": "Switch between Google Antigravity (agy) accounts in one click and see the active account's Gemini / Claude quota in the sidebar (Windows).",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "publisher": "peacekang",
   "license": "MIT",
   "repository": {
@@ -107,11 +107,17 @@
           "default": true,
           "description": "Automatically save whichever account is signed in (on startup, window focus and refresh) if it is not saved yet."
         },
+        "agyAccounts.liveRefreshMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Automatically refresh the active account's quota every N minutes while this window is focused (default 5); 0 = off."
+        },
         "agyAccounts.refreshMinutes": {
           "type": "number",
-          "default": 60,
+          "default": 15,
           "minimum": 0,
-          "description": "Automatically refresh the quota of all accounts every N minutes (default 60); 0 = off."
+          "description": "Automatically refresh the quota of all accounts every N minutes while this window is focused (default 15); 0 = off."
         },
         "agyAccounts.loginMethod": {
           "type": "string",
