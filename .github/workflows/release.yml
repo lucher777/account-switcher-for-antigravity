@@ -17,13 +17,13 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Package VSIX
-        run: npx --yes @vscode/vsce package --out extension.vsix
+        run: npx --yes @vscode/vsce@latest package --out extension.vsix
 
       - name: Publish to VS Code Marketplace
-        run: npx --yes @vscode/vsce publish --oidc --packagePath extension.vsix
+        run: npx --yes @vscode/vsce@latest publish --oidc --packagePath extension.vsix
 
       - name: Publish to Open VSX
-        run: npx --yes ovsx publish --trusted-publishing extension.vsix
+        run: npx --yes ovsx@latest publish --trusted-publishing extension.vsix
