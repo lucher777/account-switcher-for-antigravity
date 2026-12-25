@@ -2,7 +2,7 @@
   "name": "account-switcher-for-antigravity",
   "displayName": "Account Switcher for Antigravity",
   "description": "Switch between Google Antigravity (agy) accounts in one click and see the active account's Gemini / Claude quota in the sidebar (Windows).",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "publisher": "peacekang",
   "license": "MIT",
   "repository": {
@@ -38,7 +38,8 @@
         {
           "id": "agyAccounts.view",
           "name": "Accounts",
-          "type": "webview"
+          "type": "webview",
+          "icon": "media/icon.svg"
         }
       ]
     },
@@ -71,6 +72,11 @@
         "command": "agyAccounts.refresh",
         "title": "Account Switcher: Refresh",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "agyAccounts.wakeAll",
+        "title": "Account Switcher: Wake all accounts (start quota timers)",
+        "icon": "$(zap)"
       },
       {
         "command": "agyAccounts.showLog",
@@ -139,6 +145,11 @@
           "type": "boolean",
           "default": false,
           "description": "Show a Dispatch toggle on each account card to mark whether external automation/batch scripts may pick this account (writes the dispatch flag to index.json and agyAccounts.statusFile; turning it off keeps manual switching intact)."
+        },
+        "agyAccounts.wakeModel": {
+          "type": "string",
+          "default": "gemini-4-hydrogen-low",
+          "description": "Lightweight model used by Wake all to send a 1-word prompt and start each account's quota timer."
         }
       }
     }
@@ -154,7 +165,7 @@
     "claude"
   ],
   "galleryBanner": {
-    "color": "#312e81",
+    "color": "#0b1020",
     "theme": "dark"
   }
 }

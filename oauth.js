@@ -25,8 +25,12 @@ let _memClient = null;
 let _discoverPromise = null;
 
 function agyExePath() {
-  const p1 = path.join('C:/Users', os.userInfo().username, '.gemini', 'bin', 'agy.exe');
-  if (fs.existsSync(p1)) return p1;
+  const candidates = [
+    path.join('C:/Users', os.userInfo().username, '.gemini', 'bin', 'agy.exe'),
+    path.join(os.homedir(), '.gemini', 'bin', 'agy.exe'),
+    path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'agy', 'bin', 'agy.exe'),
+  ];
+  for (const p of candidates) if (fs.existsSync(p)) return p;
   return path.join(os.homedir(), '.gemini', 'bin', 'agy.exe');
 }
 
@@ -51,14 +55,24 @@ function loadCachedClient() {
 
 function saveCachedClient(clientId, clientSecret) {
   _memClient = { clientId, clientSecret };
+  const tmp = `${CLIENT_CACHE_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     const exe = agyExePath();
     const agyMtime = fs.existsSync(exe) ? fs.statSync(exe).mtimeMs : 0;
     fs.mkdirSync(STORE_DIR, { recursive: true });
-    const tmp = CLIENT_CACHE_FILE + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify({ clientId, clientSecret, agyMtime }, null, 2), 'utf8');
-    fs.renameSync(tmp, CLIENT_CACHE_FILE);
-  } catch { /* non-fatal */ }
+    try {
+      fs.renameSync(tmp, CLIENT_CACHE_FILE);
+    } catch (e) {
+      if (e && (e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'EACCES')) {
+        fs.copyFileSync(tmp, CLIENT_CACHE_FILE);
+      } else {
+        throw e;
+      }
+    }
+  } catch { /* non-fatal */ } finally {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
 }
 
 /** Stream-scan the local agy.exe binary for its embedded public Google desktop OAuth client candidates. */
@@ -126,17 +140,23 @@ async function discoverClient(refreshToken, timeoutMs = 15000) {
     const pairs = [];
     for (const clientId of ids) for (const clientSecret of secs) pairs.push({ clientId, clientSecret });
     let matched = null;
-    let lastStatus = 0;
+    let bestError = null;
     await Promise.all(pairs.map(async ({ clientId, clientSecret }) => {
       try {
         const res = await postRefresh(clientId, clientSecret, refreshToken, timeoutMs);
-        lastStatus = res.status;
         if (res.ok && res.json && res.json.access_token && !matched) {
           matched = { clientId, clientSecret, token: res.json };
+        } else if (!res.ok) {
+          const code = res.json && res.json.error ? String(res.json.error) : '';
+          const isClientErr = /invalid_client|unauthorized_client/i.test(code);
+          const priority = !isClientErr && res.status === 400 ? 3 : !isClientErr ? 2 : 1;
+          if (!bestError || priority > bestError.priority) {
+            bestError = { priority, label: code ? `${res.status}: ${code}` : String(res.status) };
+          }
         }
       } catch { /* ignore individual mismatch */ }
     }));
-    if (!matched) throw new Error(`token refresh failed (${lastStatus || 'no matching OAuth client'})`);
+    if (!matched) throw new Error(`token refresh failed (${(bestError && bestError.label) || 'no matching OAuth client'})`);
     saveCachedClient(matched.clientId, matched.clientSecret);
     return { ...matched, forRefreshToken: refreshToken };
   })();
@@ -166,7 +186,17 @@ function emailOfIdToken(idToken) {
 
 /** Opens the browser, waits for the user to pick an account, returns tokens + email. */
 async function signIn(cancelToken, timeoutMs = 180000) {
-  const client = loadCachedClient();
+  let client = loadCachedClient();
+  let discoveredUnverified = false;
+  if (!client) {
+    try {
+      const { ids, secs } = extractCandidatesFromAgy();
+      if (ids.length === 1 && secs.length === 1) {
+        client = { clientId: ids[0], clientSecret: secs[0] };
+        discoveredUnverified = true;
+      }
+    } catch { /* fall through to friendly error */ }
+  }
   if (!client) throw new Error('OAuth client not cached yet. Use the default "terminal" loginMethod first (or refresh an existing account once).');
   const state = crypto.randomBytes(16).toString('hex');
   const server = http.createServer();
@@ -214,6 +244,7 @@ async function signIn(cancelToken, timeoutMs = 180000) {
       email = ur.ok ? String((await ur.json()).email || '').trim().toLowerCase() : undefined;
     }
     if (!email) throw new Error('Could not determine the signed-in email.');
+    if (discoveredUnverified) saveCachedClient(client.clientId, client.clientSecret);
     return { email, accessToken: t.access_token, refreshToken: t.refresh_token, idToken: t.id_token || '', expiresIn: typeof t.expires_in === 'number' ? t.expires_in : 3600 };
   } finally {
     try { server.close(); } catch { /* ignore */ }
@@ -252,7 +283,13 @@ async function refresh(refreshToken, timeoutMs = 15000) {
 /** Blob in the exact shape agy keeps in Credential Manager (gemini:antigravity). */
 function toBlobBase64(t) {
   const expiry = new Date(Date.now() + t.expiresIn * 1000).toISOString();
-  return Buffer.from(JSON.stringify({ token: { access_token: t.accessToken, refresh_token: t.refreshToken, token_type: 'Bearer', expiry }, id_token: t.idToken || '' }), 'utf8').toString('base64');
+  const payload = {
+    token: { access_token: t.accessToken, refresh_token: t.refreshToken, token_type: 'Bearer', expiry },
+    auth_method: 'consumer',
+    id_token: t.idToken || '',
+  };
+  if (t.email) payload.id_token_email = String(t.email).trim().toLowerCase();
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
 }
 
-module.exports = { signIn, refresh, toBlobBase64, emailOfIdToken };
+module.exports = { signIn, refresh, toBlobBase64, emailOfIdToken, agyExePath };

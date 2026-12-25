@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.6
+
+**Auto-refresh & reliability**
+- Switched active-account quota refresh (`refreshQuota`) to Google Code Assist **cloud-first**, reusing the live credential token when fresher, supporting unsaved active accounts, and failing fast without retry sleeps when local `agy.exe --hub` exposes no separate HTTPS language-server port.
+- Fixed the global **Check** button spinning continuously during background refreshes or single-card checks (it now tracks only explicit `checkAll` runs while active background refreshes spin the active card's own button), and fixed the 5-second `scheduleResetRefresh` ping-pong loop when an account has multiple expired reset timestamps (`Set` keyed by `email|resetTime`).
+- Fixed multi-window races: merged newer `globalState` readings across windows while stripping transient `testing`/`waking` flags, added jitter + atomic `writeIfUnchanged` under the shared `Global\agy-credential-swap` mutex in `bridge.ps1`, switched all JSON/credential/status/cache writes (including `tools/agy-use.ps1`) to unique PID+random temp files with per-email write serialization, and added failure cooldown (`_lastActiveAttemptAt`) + per-email `cloudQuota` deduplication.
+- Blocked `retrieveUserQuotaSummary` from falling back to `cloudcode-pa.googleapis.com` (prod) to prevent fake 0%-used Gemini readings on `daily-cloudcode-pa` 5xx or timeout (retries daily once on 5xx instead), added `syncHomeToken` for `homes\<email>` sync, fixed `addViaTerminal` cancellation/temp-file leaks & `/v3/signin/continue` parsing, preserved metadata in `Store.updateCredential` / `agy-use.ps1` `Save-Account`, added `removeAccount` cache/timer cleanup, and disposed all timers cleanly on deactivation.
+
+**One-click Wake all (`Wake` / `agyAccounts.wakeAll`)**
+- Added a **Wake** toolbar button and `agyAccounts.wakeAll` command that silently sends a minimal 1-word prompt (`Reply with one word: ok`) to every saved account inside its isolated `homes\<email>` environment so each account's quota timer (5h / 7d window) starts ticking immediately (quota windows only begin counting down after a message is sent).
+- Runs with 3-way concurrency, live `Waking X/Y` progress and card `Waking…` badges, automatic token pre-refresh + config sync (`settings.json` / `trustedFolders.json`), configurable `agyAccounts.wakeModel` (default `gemini-4-hydrogen-low`), and automatic post-wake quota refresh from Google Code Assist.
+
+**Antigravity icons & UI refresh**
+- Redesigned `media/icon.svg` (crisp filled-path 24×24 Activity Bar & view icon, added `"icon"` to `views.agyAccounts`), `media/logo.svg`, and `media/logo.png` based on the official Google Antigravity levitating arch paired with twin switch arrows (`⇄`), updating `galleryBanner` to `#0b1020`.
+- Upgraded the sidebar with an Antigravity aurora palette (`#3186FF` Electric Blue, Mint, Cyan, Iris Violet, Coral, Amber) and calibrated Dark/Light/High-Contrast support: prismatic active-card accent bar, distinct `Ultra` / `Pro` / `Pro Trial` badges, cyan `5h` and violet `7d` tags, gradient progress bars, single-line telemetry strip (`● X/Y healthy` + `X/Y dispatch`), borderless hairline quota rows, mini pill `Dispatch` switch (`role="switch"`), calm outlined `Use` button, non-zero `99%` cap, compact `+ Add` / icon-only `Save` / `Wake` / `Check` toolbar, crisp CSP-safe SVG icons, and in-place `tickTimes()`.
+
 ## 0.1.5
 
 - Fixed the corner headline (`% 7d used`) and same-tier sorting to strictly prioritize **Gemini 7d (weekly)** quota instead of picking the lower-usage Claude pool; Claude bars remain visible below as detail without overriding the headline or order.

@@ -24,7 +24,7 @@ Save several Google Antigravity (agy) accounts on Windows, switch between them i
 - One line per window: progress bar, percentage used, and time until reset (e.g. `4h12m`, `5d3h`). Hover to see the exact reset time.
 - Bars are colour-coded: green = plenty left, amber = running low, red = used up. When a window has passed its reset time, the row shows `reset`.
 - The large number in the card's corner always tracks the **Gemini 7d (weekly)** usage percentage (falling back to Gemini 5h only if no weekly window exists), and same-tier accounts sort by Gemini 7d remaining quota first. Claude windows stay visible below for reference without overriding the corner headline or account order.
-- Quota is read live from the local agy for the **active** account, and refreshed directly from Google using each saved account's own token for **inactive** accounts, so you can compare remaining Gemini / Claude quota across all accounts side by side.
+- Quota is refreshed directly from Google Code Assist for **all** accounts (cloud-first for the active account with fast local `agy` fallback, reusing the live token), so you can compare remaining Gemini / Claude quota across all accounts side by side.
 
 **3. Account health check**
 - Click **↻** on a card, or **↻ Check all** at the top: refreshes every account's quota, subscription plan (**Ultra** / **Pro** / **Pro Trial** / **Starter**), and account eligibility concurrently via Google's API (typically 2–5 seconds for all accounts, zero model quota consumed).
@@ -63,6 +63,10 @@ Save several Google Antigravity (agy) accounts on Windows, switch between them i
   }
   ```
 
+**6. Wake all accounts (start quota timers)**
+- Quota windows (5h / 7d) only start counting down after an account sends a message. Click **Wake** in the top toolbar (or run **Account Switcher: Wake all accounts (start quota timers)**) to silently send a minimal 1-word prompt (`Reply with one word: ok`) to every saved account inside its isolated `homes\<email>` environment.
+- Runs with 3-way concurrency and live `Waking X/Y` progress, pre-refreshes expiring tokens and copies `settings.json` / `trustedFolders.json` when missing, then automatically refreshes each account's quota from Google Code Assist. Configure the lightweight model via `agyAccounts.wakeModel` (default `gemini-4-hydrogen-low`).
+
 ### Getting started
 
 1. Click the extension icon in the Activity Bar to open the **Accounts** panel.
@@ -81,10 +85,11 @@ Save several Google Antigravity (agy) accounts on Windows, switch between them i
 | `agyAccounts.loginMethod` | `terminal` | How new accounts sign in; keep the default unless troubleshooting. |
 | `agyAccounts.statusFile` | empty (off) | Optional path of a token-free JSON snapshot of every account's quota, for your own scripts. |
 | `agyAccounts.showDispatch` | `false` | Show a Dispatch toggle on each account card (updates `dispatch` in `index.json` for external scripts). |
+| `agyAccounts.wakeModel` | `gemini-4-hydrogen-low` | Lightweight model used by **Wake** (`agyAccounts.wakeAll`) to send a 1-word prompt and start each account's quota timer. |
 
 ### Commands
 
-Type `Account Switcher` in the Command Palette (`Ctrl+Shift+P`): save current account, switch account, add account, refresh, show log.
+Type `Account Switcher` in the Command Palette (`Ctrl+Shift+P`): save current account, switch account, add account, refresh, wake all accounts, show log.
 
 ### Requirements
 
@@ -123,7 +128,7 @@ Type `Account Switcher` in the Command Palette (`Ctrl+Shift+P`): save current ac
 - 每个窗口一行：进度条、已用百分比、距离重置的时间（如 `4h12m`、`5d3h`）；鼠标悬停可看完整的重置时刻。
 - 进度条按剩余量变色：绿色充足、黄色偏少、红色用完。窗口已到重置时间时显示 `reset`。
 - 卡片右上角的大数字固定显示 **Gemini 7d（周额度）已用百分比**（仅在没有周窗口时退回 Gemini 5h），同档位账号也优先按 Gemini 7d 剩余额度排序；下方的 Claude 进度条仅作明细展示，不再覆盖右上角主指标或影响排序。
-- 额度面板同时展示所有已保存账号：**当前账号**通过编辑器本地 agy 实时读取，**其他账号**使用各自保存的令牌直连刷新，方便横向对比每个号的 Gemini / Claude 剩余额度。
+- 额度面板同时展示所有已保存账号：**当前账号与其余账号**均优先直连 Google Code Assist 刷新（活动账号优先复用 live token，失败时快速回退本地 `agy`），方便横向对比每个号的 Gemini / Claude 剩余额度。
 
 **3. 账号状态与额度检查**
 - 点卡片上的 **↻**，或顶部的 **↻ Check all**：并发直连 Google 接口，一次性刷新所有账号的实时额度、最新套餐档位（**Ultra** / **Pro** / **Pro Trial** / **Starter**）和账号资格状态（10 个账号通常仅需 2–5 秒，**不消耗任何模型推理额度**）。
@@ -162,6 +167,10 @@ Type `Account Switcher` in the Command Palette (`Ctrl+Shift+P`): save current ac
   }
   ```
 
+**6. 一键唤醒全部账号（启动额度计时）**
+- Google 额度窗口（5h / 7d）只有在账号发送过消息后才会开始计时。点击顶部工具栏 **Wake** 按钮（或运行命令 **Account Switcher: Wake all accounts (start quota timers)**），会在每个账号独立的 `homes\<邮箱>` 环境里静默发送一条极简消息（`Reply with one word: ok`），让所有账号的额度开始计时。
+- 默认 3 路并发执行并实时显示 `Waking X/Y` 进度；发送前自动续期即将过期的令牌并补齐缺失的 `settings.json` / `trustedFolders.json`（不覆盖已有文件），完成后自动从 Google Code Assist 刷新每个账号的最新额度。可通过设置 `agyAccounts.wakeModel` 指定轻量模型（默认 `gemini-4-hydrogen-low`）。
+
 ### 使用方法
 
 1. 在左侧活动栏点击插件图标，打开 **Accounts** 面板。
@@ -180,10 +189,11 @@ Type `Account Switcher` in the Command Palette (`Ctrl+Shift+P`): save current ac
 | `agyAccounts.loginMethod` | `terminal` | 添加账号的登录方式，一般保持默认。 |
 | `agyAccounts.statusFile` | 空（关闭） | 可选：把各账号额度（不含令牌）写成 JSON 文件，供自己的脚本读取。 |
 | `agyAccounts.showDispatch` | `false` | 可选：在每张账号卡片底部显示 Dispatch 开关（同步更新 `index.json` 的 `dispatch` 字段）。 |
+| `agyAccounts.wakeModel` | `gemini-4-hydrogen-low` | **Wake**（一键唤醒全部账号）使用的轻量模型，用于发送 1 个词的消息启动额度计时。 |
 
 ### 命令
 
-在命令面板（`Ctrl+Shift+P`）里输入 `Account Switcher`：保存当前账号、切换账号、添加账号、刷新、查看日志（Show log）。
+在命令面板（`Ctrl+Shift+P`）里输入 `Account Switcher`：保存当前账号、切换账号、添加账号、刷新、一键唤醒全部账号、查看日志（Show log）。
 
 ### 运行要求
 

@@ -147,7 +147,7 @@ function summarizeWindows(q, now = Date.now()) {
       const grp = shortGroup(b.group);
       const expired = !!(b.resetTime && new Date(b.resetTime).getTime() <= now);
       const remaining = expired ? 1 : b.remaining;
-      return { grp, kind: b.window, remaining, usedPct: Math.round((1 - remaining) * 100), resetTime: b.resetTime, expired };
+      return { grp, kind: b.window, remaining, usedPct: remaining <= 0 ? 100 : Math.min(99, Math.round((1 - remaining) * 100)), resetTime: b.resetTime, expired };
     })
     .filter((r) => r.grp)
     .sort((a, b) => rank(a.grp, ['Gemini', 'Claude']) - rank(b.grp, ['Gemini', 'Claude']) || rank(a.kind, ['5h', 'weekly']) - rank(b.kind, ['5h', 'weekly']));

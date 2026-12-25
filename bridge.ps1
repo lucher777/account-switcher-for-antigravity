@@ -49,6 +49,20 @@ $target = 'gemini:antigravity'
 
 function Reply($o) { [Console]::Out.WriteLine(($o | ConvertTo-Json -Compress -Depth 5)); [Console]::Out.Flush() }
 
+function With-CredMutex([scriptblock]$Body, [int]$WaitSec = 15) {
+    $mutex = New-Object System.Threading.Mutex($false, 'Global\agy-credential-swap')
+    $got = $false
+    try {
+        try { $got = $mutex.WaitOne([TimeSpan]::FromSeconds($WaitSec)) }
+        catch [System.Threading.AbandonedMutexException] { $got = $true }
+        if (-not $got) { throw "credential lock timed out (${WaitSec}s)" }
+        & $Body
+    } finally {
+        if ($got) { try { $mutex.ReleaseMutex() } catch { } }
+        $mutex.Dispose()
+    }
+}
+
 Reply @{ id = 0; ok = $true; ready = $true }
 while ($true) {
     $line = [Console]::In.ReadLine()
@@ -67,9 +81,29 @@ while ($true) {
                 }
             }
             'write' {
-                $ok = [AgyCred]::Write($target, [string]$req.userName, [string]$req.blobBase64, [int]$req.persist)
-                if (-not $ok) { throw "CredWrite failed (win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+                With-CredMutex {
+                    $ok = [AgyCred]::Write($target, [string]$req.userName, [string]$req.blobBase64, [int]$req.persist)
+                    if (-not $ok) { throw "CredWrite failed (win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+                }
                 Reply @{ id = $id; ok = $true }
+            }
+            'writeIfUnchanged' {
+                $skipped = $false
+                With-CredMutex {
+                    $r = [AgyCred]::Read($target)
+                    if ($null -eq $r) {
+                        $skipped = $true
+                    } else {
+                        $curBlob = $r.Split("`n")[2]
+                        if ($curBlob -ne [string]$req.expectedBlobBase64) {
+                            $skipped = $true
+                        } else {
+                            $ok = [AgyCred]::Write($target, [string]$req.userName, [string]$req.blobBase64, [int]$req.persist)
+                            if (-not $ok) { throw "CredWrite failed (win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+                        }
+                    }
+                }
+                Reply @{ id = $id; ok = $true; skipped = $skipped }
             }
             'killAgy' {
                 # only agy.exe processes spawned by the given extension-host pid (this window)
@@ -89,7 +123,7 @@ while ($true) {
                 Reply @{ id = $id; ok = $true; agy = $list }
             }
             'delete' {
-                [void][AgyCred]::CredDelete($target, 1, 0)
+                With-CredMutex { [void][AgyCred]::CredDelete($target, 1, 0) }
                 Reply @{ id = $id; ok = $true }
             }
             'protect' {

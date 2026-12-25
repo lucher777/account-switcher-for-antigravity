@@ -2,32 +2,45 @@
 // Quota of a *saved* (not currently active) account, straight from Google Code Assist using that
 // account's own token. Same service the local agy backend talks to.
 // agy itself talks to daily-cloudcode-pa; usage is tracked there (the prod host showed unused Gemini
-// quota for an account that had used it). Prod stays as a fallback.
-const HOSTS = ['https://daily-cloudcode-pa.googleapis.com/v1internal', 'https://cloudcode-pa.googleapis.com/v1internal'];
+// quota for an account that had used it). Only allow prod fallback for metadata calls (loadCodeAssist),
+// never for retrieveUserQuotaSummary.
+const DAILY_HOST = 'https://daily-cloudcode-pa.googleapis.com/v1internal';
+const PROD_HOST = 'https://cloudcode-pa.googleapis.com/v1internal';
 // Google only includes the "Gemini Models" group (5h + weekly) when the caller identifies as agy;
 // with any other User-Agent the summary carries just the Claude/GPT group.
 const UA = 'antigravity/cli/1.5.25 (aidev_client; os_type=windows; arch=amd64; auth_method=consumer)';
 
-async function post(method, accessToken, body, timeoutMs = 15000) {
+async function post(method, accessToken, body, opts = {}) {
+  const { timeoutMs = 15000, allowProdFallback = false } = typeof opts === 'number' ? { timeoutMs: opts } : (opts || {});
+  const hosts = allowProdFallback ? [DAILY_HOST, PROD_HOST] : [DAILY_HOST];
   let last;
-  for (const host of HOSTS) {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), timeoutMs);
-    try {
-      const r = await fetch(`${host}:${method}`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json', 'User-Agent': UA },
-        body: JSON.stringify(body || {}),
-        signal: ac.signal,
-      });
-      const text = await r.text();
-      let json; try { json = JSON.parse(text); } catch { /* keep text */ }
-      last = { status: r.status, json, text };
-      if (r.status < 500) return last;
-    } catch (e) {
-      last = { status: 0, json: undefined, text: e && e.name === 'AbortError' ? 'request timed out' : String(e.message) };
-    } finally {
-      clearTimeout(timer);
+  for (let i = 0; i < hosts.length; i++) {
+    const host = hosts[i];
+    const maxAttempts = allowProdFallback ? 1 : 2;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), timeoutMs);
+      try {
+        const r = await fetch(`${host}:${method}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json', 'User-Agent': UA },
+          body: JSON.stringify(body || {}),
+          signal: ac.signal,
+        });
+        const text = await r.text();
+        let json; try { json = JSON.parse(text); } catch { /* keep text */ }
+        last = { status: r.status, json, text };
+        if (r.status < 500) return last;
+      } catch (e) {
+        last = { status: 0, json: undefined, text: e && e.name === 'AbortError' ? 'request timed out' : String(e.message) };
+        if (allowProdFallback) break;
+        return last;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!allowProdFallback && attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 800));
+      }
     }
   }
   return last;
@@ -75,7 +88,7 @@ function extractEligibility(json) {
 
 /** Project id, subscription tier, and eligibility Code Assist associates with the account. */
 async function loadProject(accessToken, log) {
-  const r = await post('loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' } });
+  const r = await post('loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' } }, { allowProdFallback: true });
   log(`loadCodeAssist -> ${brief(r)}`);
   if (r.status !== 200 || !r.json) {
     return { project: undefined, tier: undefined, eligibility: extractEligibility(r.json), status: r.status, error: brief(r) };
@@ -91,15 +104,15 @@ async function loadProject(accessToken, log) {
 }
 
 /** Returns { raw, project, tier, eligibility }. Throws Error with .status and .eligibility on failure. */
-async function fetchSummary(accessToken, knownProject, log) {
+async function fetchSummary(accessToken, knownProject, log, { skipLoadProject = false } = {}) {
   let project = knownProject, tier, eligibility;
-  let r = await post('retrieveUserQuotaSummary', accessToken, project ? { project } : {});
+  let r = await post('retrieveUserQuotaSummary', accessToken, project ? { project } : {}, { allowProdFallback: false });
   log(`retrieveUserQuotaSummary${project ? '(project)' : ''} -> ${brief(r)}`);
-  if (r.status !== 200 && r.status !== 401 && r.status !== 403 && !project) {
+  if (!skipLoadProject && r.status !== 200 && r.status !== 401 && r.status !== 403 && !project) {
     const lp = await loadProject(accessToken, log);
     project = lp.project; tier = lp.tier; eligibility = lp.eligibility;
     if (project) {
-      r = await post('retrieveUserQuotaSummary', accessToken, { project });
+      r = await post('retrieveUserQuotaSummary', accessToken, { project }, { allowProdFallback: false });
       log(`retrieveUserQuotaSummary(project) -> ${brief(r)}`);
     }
   }

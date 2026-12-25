@@ -38,21 +38,46 @@ class Bridge {
     if (this.ready) return this.ready;
     this.ready = new Promise((resolve, reject) => {
       const t0 = Date.now();
+      let settled = false;
+      const settleReject = (err) => {
+        if (!settled) { settled = true; reject(err); }
+      };
       const p = cp.spawn('powershell.exe',
         ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.script],
         { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       this.proc = p;
+      const startupTimer = setTimeout(() => {
+        const err = new Error('PowerShell bridge startup timed out');
+        log(err.message);
+        try { p.kill(); } catch { /* ignore */ }
+        if (this.proc === p) { this.proc = null; this.ready = null; }
+        this.fail(err);
+        settleReject(err);
+      }, 15000);
       p.stderr.on('data', (d) => log('bridge stderr: ' + String(d).trim()));
-      p.on('error', (e) => { this.fail(e); reject(e); });
+      p.on('error', (e) => {
+        clearTimeout(startupTimer);
+        if (this.proc === p) { this.proc = null; this.ready = null; }
+        this.fail(e);
+        settleReject(e);
+      });
       p.on('exit', (code) => {
+        clearTimeout(startupTimer);
+        const err = new Error(`PowerShell bridge exited (${code})`);
         log(`bridge exited (${code})`);
-        this.fail(new Error('PowerShell bridge exited'));
-        this.proc = null; this.ready = null;
+        if (this.proc === p) { this.proc = null; this.ready = null; }
+        this.fail(err);
+        settleReject(err);
       });
       const rl = readline.createInterface({ input: p.stdout });
       rl.on('line', (line) => {
         let msg; try { msg = JSON.parse(line); } catch { return; }
-        if (msg.ready) { log(`bridge ready in ${Date.now() - t0}ms`); resolve(); return; }
+        if (msg.ready) {
+          clearTimeout(startupTimer);
+          log(`bridge ready in ${Date.now() - t0}ms`);
+          if (!settled) { settled = true; resolve(); }
+          return;
+        }
         const w = this.pending.get(msg.id);
         if (!w) return;
         this.pending.delete(msg.id);
@@ -68,11 +93,20 @@ class Bridge {
   }
   async call(req, timeoutMs = 20000) {
     await this.start();
+    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
+      throw new Error('PowerShell bridge not running');
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`bridge timeout (${req.op})`)); }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.proc.stdin.write(JSON.stringify({ ...req, id }) + '\n');
+      try {
+        this.proc.stdin.write(JSON.stringify({ ...req, id }) + '\n');
+      } catch (e) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(e);
+      }
     });
   }
   dispose() { try { this.proc && this.proc.kill(); } catch { /* ignore */ } }
@@ -115,18 +149,84 @@ function normalizeJson(json) {
   return JSON.stringify(j);
 }
 const expiryOf = (json) => { try { return Date.parse(JSON.parse(json).token.expiry) || 0; } catch { return 0; } };
-/** The newest token we have for an account: its home (agy refreshes it there) or the saved record. */
-function freshestJson(email, rec) {
-  let json = Buffer.from(rec.blobBase64, 'base64').toString('utf8');
-  try { const h = fsx.readFileSync(homeTokenFile(email), 'utf8').trim(); if (expiryOf(h) > expiryOf(json)) json = h; } catch { /* no home yet */ }
-  return normalizeJson(json);
+/** The newest token we have for an account: saved record, its home, or an extra live JSON candidate. */
+function freshestJson(email, rec, extraJson) {
+  let best = null;
+  let bestExp = -1;
+  const consider = (raw) => {
+    if (!raw) return;
+    const exp = expiryOf(raw);
+    if (best === null || exp > bestExp) { best = raw; bestExp = exp; }
+  };
+  if (rec && rec.blobBase64) consider(Buffer.from(rec.blobBase64, 'base64').toString('utf8'));
+  try { consider(fsx.readFileSync(homeTokenFile(email), 'utf8').trim()); } catch { /* no home yet */ }
+  if (extraJson) consider(extraJson);
+  if (best === null) throw new Error(`no token available for ${email}`);
+  return normalizeJson(best);
 }
-function ensureHome(email, rec) {
+function atomicWriteFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  if (!fsx.existsSync(dir)) fsx.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  fsx.writeFileSync(tmp, content, 'utf8');
+  try {
+    try {
+      fsx.renameSync(tmp, filePath);
+    } catch (e) {
+      if (e && (e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'EACCES')) {
+        fsx.copyFileSync(tmp, filePath);
+      } else {
+        throw e;
+      }
+    }
+  } finally {
+    try { if (fsx.existsSync(tmp)) fsx.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+function syncHomeToken(email, rec, { force = false } = {}) {
   const f = homeTokenFile(email);
-  if (fsx.existsSync(f)) return false;
-  fsx.mkdirSync(path.dirname(f), { recursive: true });
-  fsx.writeFileSync(f, normalizeJson(Buffer.from(rec.blobBase64, 'base64').toString('utf8')), 'utf8');
-  return true;
+  const norm = normalizeJson(Buffer.from(rec.blobBase64, 'base64').toString('utf8'));
+  if (!fsx.existsSync(f)) {
+    fsx.mkdirSync(path.dirname(f), { recursive: true });
+    atomicWriteFile(f, norm);
+    return true;
+  }
+  if (force) {
+    atomicWriteFile(f, norm);
+    return true;
+  }
+  try {
+    const existing = fsx.readFileSync(f, 'utf8').trim();
+    if (expiryOf(norm) > expiryOf(existing)) {
+      atomicWriteFile(f, norm);
+      return true;
+    }
+  } catch {
+    atomicWriteFile(f, norm);
+    return true;
+  }
+  return false;
+}
+
+function syncHomeConfig(email) {
+  try {
+    const os = require('os');
+    const candidates = [
+      path.join('C:/Users', os.userInfo().username, '.gemini'),
+      path.join(os.homedir(), '.gemini'),
+    ];
+    const srcDir = candidates.find((d) => fsx.existsSync(d));
+    if (!srcDir) return;
+    const dstDir = path.join(HOMES_DIR, email, '.gemini');
+    fsx.mkdirSync(dstDir, { recursive: true });
+    for (const f of ['settings.json', 'trustedFolders.json']) {
+      const src = path.join(srcDir, f);
+      const dst = path.join(dstDir, f);
+      if (fsx.existsSync(src) && !fsx.existsSync(dst)) {
+        fsx.copyFileSync(src, dst);
+      }
+    }
+  } catch { /* non-fatal */ }
 }
 
 const HEALTH_KEY = 'agyAccounts.health.v1';
@@ -159,9 +259,18 @@ class Store {
   constructor(ctx) {
     this.ctx = ctx;
     this.bridge = null; // set by App
+    this._writeLocks = new Map();
     fsx.mkdirSync(STORE_DIR, { recursive: true });
     this.idx = this.loadIndex();
     this.dismissed = this.loadDismissed();
+  }
+  async withEmailLock(email, fn) {
+    const prev = this._writeLocks.get(email) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    this._writeLocks.set(email, run);
+    try { return await run; } finally {
+      if (this._writeLocks.get(email) === run) this._writeLocks.delete(email);
+    }
   }
   loadIndex() {
     try { const j = JSON.parse(fsx.readFileSync(INDEX_FILE, 'utf8')); if (Array.isArray(j.accounts)) return j.accounts; } catch { /* first run */ }
@@ -174,9 +283,7 @@ class Store {
   }
   isDismissed(email) { return this.dismissed.includes(email); }
   writeIndex() {
-    const tmp = INDEX_FILE + '.tmp';
-    fsx.writeFileSync(tmp, JSON.stringify({ version: 1, accounts: this.idx, dismissed: this.dismissed }, null, 2), 'utf8');
-    fsx.renameSync(tmp, INDEX_FILE);
+    atomicWriteFile(INDEX_FILE, JSON.stringify({ version: 1, accounts: this.idx, dismissed: this.dismissed }, null, 2));
     try { this._mtime = fsx.statSync(INDEX_FILE).mtimeMs; } catch { /* ignore */ }
   }
   file(email) { return path.join(STORE_DIR, encodeURIComponent(email) + '.cred'); }
@@ -190,10 +297,10 @@ class Store {
   list() { this.syncFromDisk(); return this.idx; }
   async setList(l) { this.idx = l; this.writeIndex(); }
   async writeRecord(email, rec) {
-    const r = await this.bridge.call({ op: 'protect', text: JSON.stringify(rec) });
-    const tmp = this.file(email) + '.tmp';
-    fsx.writeFileSync(tmp, r.data, 'utf8');
-    fsx.renameSync(tmp, this.file(email));
+    return this.withEmailLock(email, async () => {
+      const r = await this.bridge.call({ op: 'protect', text: JSON.stringify(rec) });
+      atomicWriteFile(this.file(email), r.data);
+    });
   }
   async getRecord(email) {
     const f = this.file(email);
@@ -212,7 +319,7 @@ class Store {
   async save(email, rec) {
     this.syncFromDisk();
     await this.writeRecord(email, rec);
-    try { if (ensureHome(email, rec)) log(`created agy environment for ${email}`); } catch (e) { log(`ensureHome ${email} failed: ${e.message}`); }
+    try { if (syncHomeToken(email, rec, { force: true })) log(`synced agy environment for ${email}`); } catch (e) { log(`syncHomeToken ${email} failed: ${e.message}`); }
     const wasDismissed = this.isDismissed(email);
     if (wasDismissed) this.dismissed = this.dismissed.filter((e) => e !== email);
     if (!this.idx.find((a) => a.email === email)) { this.idx.push({ email, label: email, savedAt: Date.now() }); this.writeIndex(); }
@@ -223,6 +330,19 @@ class Store {
     if (!this.idx.find((a) => a.email === email)) return false;
     await this.writeRecord(email, rec);
     return true;
+  }
+  /** Refresh only credential fields of a saved account, preserving cached metadata (tier, tierAt, project). */
+  async updateCredential(email, cred) {
+    this.syncFromDisk();
+    if (!this.idx.find((a) => a.email === email)) return false;
+    return this.withEmailLock(email, async () => {
+      const existing = await this.getRecord(email).catch(() => null);
+      const merged = { ...(existing || {}), ...cred };
+      const r = await this.bridge.call({ op: 'protect', text: JSON.stringify(merged) });
+      atomicWriteFile(this.file(email), r.data);
+      try { syncHomeToken(email, merged, { force: false }); } catch (e) { log(`syncHomeToken ${email} failed: ${e.message}`); }
+      return true;
+    });
   }
   async remove(email) {
     this.syncFromDisk();
@@ -246,7 +366,7 @@ class Store {
       if (!fsx.existsSync(this.file(a.email))) {
         try { await this.getRecord(a.email); } catch (e) { log(`migrate ${a.email} failed: ${e.message}`); }
       }
-      try { const rec = await this.getRecord(a.email); if (rec && ensureHome(a.email, rec)) log(`created agy environment for ${a.email}`); } catch (e) { log(`ensureHome ${a.email} failed: ${e.message}`); }
+      try { const rec = await this.getRecord(a.email); if (rec && syncHomeToken(a.email, rec, { force: false })) log(`synced agy environment for ${a.email}`); } catch (e) { log(`syncHomeToken ${a.email} failed: ${e.message}`); }
     }
     this.writeIndex();
   }
@@ -263,7 +383,10 @@ class Panel {
     view.onDidChangeVisibility(() => {
       if (view.visible) {
         this.refresh();
-        this.app.onFocusOrVisible('panel');
+        if (!this.app.busy && !this.app.adding) {
+          const autoSave = vscode.workspace.getConfiguration('agyAccounts').get('autoSaveLive', true);
+          this.app.syncLive({ autoSave }).then(() => this.app.onFocusOrVisible('panel'));
+        }
       }
     });
     this.refresh();
@@ -276,11 +399,14 @@ class Panel {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link href="${uri('panel.css')}" rel="stylesheet"><title>Account Switcher for Antigravity</title></head><body>
 <div class="toolbar">
-  <button class="primary" data-action="addAccount" title="Sign in to a Google account in a separate, isolated environment">＋ Add account</button>
-  <button class="save" data-action="saveCurrent" title="Save the account currently signed in to the editor">Save current</button>
-  <button data-action="checkAll" title="Check every account: refresh its quota and test that it answers"><span>&#8635;</span> Check all</button>
+  <button class="primary" data-action="addAccount" title="Sign in to a Google account in an isolated environment"><span class="ico"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg></span>Add</button>
+  <button class="save icon-only" data-action="saveCurrent" title="Save the account currently signed in to the editor" aria-label="Save current account"><span class="ico"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 2.5h7l2 2v9h-9z"/><path d="M5.5 2.5v3.5h4.5V2.5M5.5 13.5V9.5h5v4"/></svg></span></button>
+  <div class="toolbar-right">
+    <button class="wake-all" data-action="wakeAll" title="Wake all accounts: send a tiny 1-word message to every account so quota timers start running, then refresh"><span class="ico"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2L4.2 8.8H8L7 14l4.8-6.8H8z"/></svg></span>Wake</button>
+    <button class="check-all" data-action="checkAll" title="Check every account: refresh quota, plan tier, and account status (uses no model quota)"><span class="ico"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.3-3.35"/><path d="M13 2.5v2.7h-2.7"/></svg></span>Check</button>
+  </div>
 </div>
-<div id="hint" class="hint" hidden></div>
+<div id="hint" class="hint" role="status" aria-live="polite" hidden></div>
 <div id="summary" class="summary"></div>
 <div id="accounts"></div>
 <div id="empty" class="empty" hidden>No accounts yet. Click “＋ Add account” to add one.</div>
@@ -299,8 +425,10 @@ class Panel {
       switching: a.switchingTo || null,
       quotaBusy: !!a.quotaBusy,
       othersBusy: !!a.othersBusy,
-      checkingAll: !!a._checkAllPromise,
+      checkingAll: !!(a.checkingAll || a._checkAllPromise),
       checkProgress: a.checkProgress || null,
+      wakingAll: !!(a.wakingAll || a._wakeAllPromise),
+      wakeProgress: a.wakeProgress || null,
       adding: !!a.adding,
       showDispatch: !!cfg.get('showDispatch', false),
       liveRefreshMinutes: liveMinutes,
@@ -321,6 +449,7 @@ class Panel {
       if (m.type === 'addAccount') return await run('agyAccounts.addAccount');
       if (m.type === 'refreshAll') return await run('agyAccounts.refresh');
       if (m.type === 'checkAll') return await this.app.checkAll();
+      if (m.type === 'wakeAll') return await this.app.wakeAll();
       if (m.type === 'check') return await this.app.checkOne(m.email);
       if (m.type === 'refreshOne') return await this.app.refreshOne(m.email);
       if (m.type === 'switch') return await run('agyAccounts.use', { accountEmail: m.email });
@@ -336,7 +465,7 @@ class Panel {
         vscode.env.openExternal(vscode.Uri.parse(u.toString()));
         return;
       }
-      if (m.type === 'toggleDispatch') { const x = this.app.store.list().find((a) => a.email === m.email); if (x) { await this.app.store.setDispatch(m.email, x.dispatch === false); this.refresh(); } return; }
+      if (m.type === 'toggleDispatch') { const x = this.app.store.list().find((a) => a.email === m.email); if (x) { await this.app.store.setDispatch(m.email, x.dispatch === false); this.app.scheduleStatus({ force: true }); this.refresh(); } return; }
       if (m.type === 'rename') return await run('agyAccounts.rename', { accountEmail: m.email });
       if (m.type === 'remove') return await run('agyAccounts.remove', { accountEmail: m.email });
     } catch (e) {
@@ -357,16 +486,23 @@ class App {
     this.quotas = ctx.globalState.get(QUOTA_KEY, {});
     for (const q of Object.values(this.quotas)) if (q) q.tier = quota.cleanTier(q.tier);   // drop prose saved by older versions
     this.health = ctx.globalState.get(HEALTH_KEY, {});
-    for (const k of Object.keys(this.health)) delete this.health[k].testing;
+    for (const k of Object.keys(this.health)) { delete this.health[k].testing; delete this.health[k].waking; }
     this.quotaBusy = false;
     this.othersBusy = false;
+    this.checkingAll = false;
     this._checkAllPromise = null;
+    this.wakingAll = false;
+    this._wakeAllPromise = null;
+    this.wakeProgress = null;
+    this._cloudInFlight = new Map();
+    this._lastActiveAttemptAt = 0;
     this.checkProgress = null;
     this.lastOthersRefreshAt = 0;
     this._liveTimer = null;
     this._allTimer = null;
     this._resetTimer = null;
-    this._resetAttempted = new Map();
+    this._resetAttempted = new Set();
+    this._deletedEmails = new Set();
     this.tree = new Panel(this);
     this.switchingTo = null;
     this.adding = false;
@@ -388,6 +524,75 @@ class App {
     if (this._liveTimer) { clearInterval(this._liveTimer); this._liveTimer = null; }
     if (this._allTimer) { clearInterval(this._allTimer); this._allTimer = null; }
     if (this._resetTimer) { clearTimeout(this._resetTimer); this._resetTimer = null; }
+    if (this._statusTimer) { clearTimeout(this._statusTimer); this._statusTimer = null; }
+  }
+
+  /** Merge newer readings written by other VS Code windows into this window's in-memory cache. */
+  mergeGlobalState() {
+    const listed = new Set(this.store.list().map((a) => a.email));
+    for (const e of [...this._deletedEmails]) {
+      if (listed.has(e)) this._deletedEmails.delete(e);
+    }
+    const diskQuotas = this.ctx.globalState.get(QUOTA_KEY, {}) || {};
+    for (const [email, dq] of Object.entries(diskQuotas)) {
+      if (!dq || this._deletedEmails.has(email)) continue;
+      const lq = this.quotas[email];
+      const dAt = dq.fetchedAt || 0;
+      const lAt = (lq && lq.fetchedAt) || 0;
+      if (!lq || dAt > lAt || (dAt === lAt && lq.stale && !dq.stale)) {
+        this.quotas[email] = { ...dq, tier: quota.cleanTier(dq.tier) };
+      }
+    }
+    const diskHealth = this.ctx.globalState.get(HEALTH_KEY, {}) || {};
+    for (const [email, dh] of Object.entries(diskHealth)) {
+      if (!dh || this._deletedEmails.has(email)) continue;
+      const clean = { ...dh };
+      delete clean.testing;
+      delete clean.waking;
+      const lh = this.health[email];
+      if (!lh || (clean.at || 0) > (lh.at || 0)) {
+        const merged = { ...clean };
+        if (lh && lh.testing) merged.testing = true;
+        if (lh && lh.waking) merged.waking = true;
+        this.health[email] = merged;
+      }
+    }
+  }
+
+  async persistQuotas() {
+    this.mergeGlobalState();
+    for (const e of this._deletedEmails) delete this.quotas[e];
+    await this.ctx.globalState.update(QUOTA_KEY, this.quotas);
+  }
+
+  async persistHealth() {
+    this.mergeGlobalState();
+    const outObj = {};
+    for (const [email, h] of Object.entries(this.health)) {
+      if (!h || this._deletedEmails.has(email)) continue;
+      const copy = { ...h };
+      delete copy.testing;
+      delete copy.waking;
+      outObj[email] = copy;
+    }
+    await this.ctx.globalState.update(HEALTH_KEY, outObj);
+  }
+
+  async removeAccount(email) {
+    if (!email) return;
+    await this.store.remove(email);
+    this._deletedEmails.add(email);
+    delete this.quotas[email];
+    delete this.health[email];
+    for (const key of [...this._resetAttempted]) {
+      if (key.startsWith(`${email}|`)) this._resetAttempted.delete(key);
+    }
+    await this.persistQuotas();
+    await this.persistHealth();
+    this.renderStatus();
+    this.tree.refresh();
+    this.scheduleResetRefresh();
+    this.scheduleStatus({ force: true });
   }
 
   /** Set up focus-aware background refresh timers (safe to call again on settings change). */
@@ -398,31 +603,35 @@ class App {
     log(`auto refresh: active=${liveMinutes}m all=${allMinutes}m (focused window only)`);
     if (liveMinutes > 0) {
       this._liveTimer = setInterval(() => {
-        if (!vscode.window.state.focused || this.busy || this.adding || this._checkAllPromise) return;
+        if (!vscode.window.state.focused || this.busy || this.adding || this.checkingAll || this._checkAllPromise || this.wakingAll || this._wakeAllPromise) return;
         this.syncLive().then(() => this.refreshActiveIfStale(30000));
       }, Math.max(1, liveMinutes) * 60000);
     }
     if (allMinutes > 0) {
       this._allTimer = setInterval(() => {
-        if (!vscode.window.state.focused || this.busy || this.adding || this._checkAllPromise) return;
-        this.syncLive().then(() => this.refreshQuota()).then(() => this.refreshOthers());
+        if (!vscode.window.state.focused || this.busy || this.adding || this.checkingAll || this._checkAllPromise || this.wakingAll || this._wakeAllPromise) return;
+        this.syncLive().then(() => this.refreshQuota()).then(() => this.refreshOthers({ force: true }));
       }, Math.max(1, allMinutes) * 60000);
     }
     this.scheduleResetRefresh();
   }
 
-  /** Refresh the active account if its cached reading is older than minAgeMs. */
+  /** Refresh the active account if its cached reading and last attempt are both older than minAgeMs. */
   async refreshActiveIfStale(minAgeMs = 60000) {
-    if (!this.liveEmail || this.busy || this.adding || this.quotaBusy || this._checkAllPromise) return;
+    if (!this.liveEmail || this.busy || this.adding || this.quotaBusy || this.checkingAll || this._checkAllPromise || this.wakingAll || this._wakeAllPromise) return;
     const q = this.quotas[this.liveEmail];
-    if (!q || !q.fetchedAt || Date.now() - q.fetchedAt >= minAgeMs) {
-      await this.refreshQuota({ retries: 1 });
+    const last = Math.max((q && q.fetchedAt) || 0, this._lastActiveAttemptAt || 0);
+    if (Date.now() - last >= minAgeMs) {
+      await this.refreshQuota();
     }
   }
 
   /** Refresh stale readings when the user returns to this window or opens the Accounts panel. */
   onFocusOrVisible(reason) {
-    if (this.busy || this.adding || this._checkAllPromise) return;
+    if (this.busy || this.adding || this.checkingAll || this._checkAllPromise || this.wakingAll || this._wakeAllPromise) return;
+    this.mergeGlobalState();
+    this.renderStatus();
+    this.tree.refresh();
     const { liveMinutes, allMinutes } = this.getRefreshConfig();
     if (liveMinutes > 0) {
       this.refreshActiveIfStale(60000).catch((e) => log(`onFocusOrVisible(${reason}) active failed: ${e.message}`));
@@ -452,9 +661,10 @@ class App {
         if (!b || b.kind !== 'window' || !b.resetTime || !quota.shortGroup(b.group)) continue;
         const ts = Date.parse(b.resetTime);
         if (!Number.isFinite(ts)) continue;
-        // Skip already-refreshed past resets or already-attempted resets to avoid retry loops
-        if (ts <= now && (fetchedAt >= ts || this._resetAttempted.get(a.email) === b.resetTime)) continue;
-        if (!best || ts < best.ts) best = { email: a.email, resetTime: b.resetTime, ts };
+        const key = `${a.email}|${b.resetTime}`;
+        // Skip already-refreshed past resets or already-attempted (email, resetTime) pairs to avoid retry loops
+        if (ts <= now && (fetchedAt >= ts || this._resetAttempted.has(key))) continue;
+        if (!best || ts < best.ts) best = { email: a.email, resetTime: b.resetTime, ts, key };
       }
     }
     if (!best) return;
@@ -462,9 +672,11 @@ class App {
     const delayMs = Math.min(6 * 3600000, Math.max(5000, best.ts - now + 5000));
     this._resetTimer = setTimeout(async () => {
       this._resetTimer = null;
-      if (!vscode.window.state.focused || this.busy || this.adding || this._checkAllPromise) return;
+      if (!vscode.window.state.focused || this.busy || this.adding || this.checkingAll || this._checkAllPromise || this.wakingAll || this._wakeAllPromise) return;
+      if ((best.email === this.liveEmail && this.quotaBusy) || (best.email !== this.liveEmail && this.othersBusy)) return;
       if (Date.now() < best.ts) { this.scheduleResetRefresh(); return; }
-      this._resetAttempted.set(best.email, best.resetTime);
+      if (this._resetAttempted.size > 200) this._resetAttempted.clear();
+      this._resetAttempted.add(best.key);
       log(`reset-timer: refreshing ${best.email} after window reset (${best.resetTime})`);
       try { await this.refreshOne(best.email); } catch (e) { log(`reset-timer failed: ${e.message}`); }
       this.scheduleResetRefresh();
@@ -472,16 +684,18 @@ class App {
   }
 
   /** Optional token-free snapshot for external scripts (setting agyAccounts.statusFile; empty = off). */
-  scheduleStatus() {
+  scheduleStatus({ force = false } = {}) {
     clearTimeout(this._statusTimer);
-    this._statusTimer = setTimeout(() => this.writeStatus(), 800);
+    this._statusTimer = setTimeout(() => this.writeStatus({ force }), 800);
   }
-  writeStatus() {
+  writeStatus({ force = false } = {}) {
+    if (!force && !vscode.window.state.focused) return;
     // explicit setting wins ('' = off)
     const si = vscode.workspace.getConfiguration('agyAccounts').inspect('statusFile') || {};
     const file = si.workspaceFolderValue ?? si.workspaceValue ?? si.globalValue ?? '';
     if (!file) return;
     try {
+      this.mergeGlobalState();
       const now = Date.now();
       const accounts = this.store.list().map((a) => {
         const q = this.quotas[a.email];
@@ -503,10 +717,7 @@ class App {
           fetchedAt: q && q.fetchedAt ? new Date(q.fetchedAt).toISOString() : null, via: q && q.via, error: q && q.summaryError,
         };
       });
-      if (!fsx.existsSync(path.dirname(file))) fsx.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = file + '.tmp';
-      fsx.writeFileSync(tmp, JSON.stringify({ updatedAt: new Date().toISOString(), note: 'No tokens. Written by Account Switcher for Antigravity.', store: STORE_DIR, accounts }, null, 2), 'utf8');
-      fsx.renameSync(tmp, file);
+      atomicWriteFile(file, JSON.stringify({ updatedAt: new Date().toISOString(), note: 'No tokens. Written by Account Switcher for Antigravity.', store: STORE_DIR, accounts }, null, 2));
     } catch (e) { log('writeStatus failed: ' + e.message); }
   }
 
@@ -521,9 +732,14 @@ class App {
    * must refresh it within 10 s ("keyringAuth: timed out after 10s") or it reports "not logged in";
    * through a slow proxy that refresh often takes longer. Refreshing ahead of time avoids that.
    */
-  async keepLiveFresh(minLeftMs = 15 * 60000) {
+  async keepLiveFresh(minLeftMs = 15 * 60000, { jitter = false } = {}) {
     if (this.busy || this.switchingTo || this.adding) return;
     try {
+      // Unfocused windows yield briefly so a focused window refreshes first and avoids duplicate OAuth calls.
+      if (jitter && !vscode.window.state.focused) {
+        await new Promise((r) => setTimeout(r, 1000 + Math.floor(Math.random() * 4000)));
+        if (this.busy || this.switchingTo || this.adding) return;
+      }
       const live = await this.readLive();
       if (!live || !live.email) return;
       const j = JSON.parse(Buffer.from(live.blobBase64, 'base64').toString('utf8'));
@@ -532,16 +748,23 @@ class App {
       if (exp - Date.now() > minLeftMs) return;
       if (!tok.refresh_token) { log(`keepLiveFresh: ${live.email} has no refresh token`); return; }
       const t = await oauth.refresh(tok.refresh_token);
-      // re-read: skip the write if the account was switched meanwhile
-      const again = await this.readLive();
-      if (!again || again.email !== live.email || again.blobBase64 !== live.blobBase64) { log('keepLiveFresh: credential changed meanwhile, skipped'); return; }
       j.token = { ...tok, access_token: t.accessToken, refresh_token: t.refreshToken, token_type: tok.token_type || 'Bearer', expiry: new Date(Date.now() + t.expiresIn * 1000).toISOString() };
-      await this.bridge.call({ op: 'write', userName: live.userName || 'antigravity', blobBase64: Buffer.from(JSON.stringify(j), 'utf8').toString('base64'), persist: live.persist ?? 2 });
+      const newBlobBase64 = Buffer.from(JSON.stringify(j), 'utf8').toString('base64');
+      const wr = await this.bridge.call({
+        op: 'writeIfUnchanged',
+        userName: live.userName || 'antigravity',
+        expectedBlobBase64: live.blobBase64,
+        blobBase64: newBlobBase64,
+        persist: live.persist ?? 2,
+      });
+      if (wr && wr.skipped) { log('keepLiveFresh: credential changed meanwhile, skipped'); return; }
+      await this.store.updateCredential(live.email, { userName: live.userName || 'antigravity', blobBase64: newBlobBase64, persist: live.persist ?? 2 }).catch(() => false);
       log(`keepLiveFresh: refreshed live token of ${live.email}, valid until ${j.token.expiry}`);
     } catch (e) { log('keepLiveFresh failed: ' + e.message); }
   }
 
   async syncLive({ autoSave = false } = {}) {
+    const prevEmail = this.liveEmail;
     try {
       const live = await this.readLive();
       this.liveEmail = live && live.email;
@@ -550,6 +773,7 @@ class App {
         log(`auto-saved live account ${live.email}`);
       }
     } catch (e) { log('syncLive failed: ' + e.message); this.liveEmail = undefined; }
+    if (this.liveEmail !== prevEmail) this._lastActiveAttemptAt = 0;
     this.renderStatus();
     this.tree.refresh();
   }
@@ -574,42 +798,55 @@ class App {
     this.status.show();
   }
 
-  async refreshQuota({ retries = 0 } = {}) {
-    if (this.quotaBusy || !this.liveEmail) return;
-    this.quotaBusy = true; this.tree.refresh();
+  /** Try reading quota from this window's local agy language server. Fails fast when no LS port exists. */
+  async localQuota(email, { retries = 0 } = {}) {
+    for (let i = 0; ; i++) {
+      try {
+        const t0 = Date.now();
+        const ep = await quota.locate(this.bridge, process.pid);
+        const q = await quota.fetchQuota(ep);
+        if (q.email && q.email.toLowerCase() !== email) throw new Error(`agy reports ${q.email}, expected ${email}`);
+        const prev = this.quotas[email];
+        // an incomplete reading never replaces a complete one (the panel would lose rows)
+        const win = (bs) => (bs || []).some((b) => b.kind === 'window');
+        const keepPrev = prev && ((!win(q.buckets) && win(prev.buckets)) || (!quota.complete(q.buckets) && quota.complete(prev.buckets)));
+        this.quotas[email] = keepPrev
+          ? { ...prev, stale: true }   // keep the last good 5h/7d reading
+          : { fetchedAt: Date.now(), buckets: q.buckets, tier: quota.cleanTier(q.tier) || quota.cleanTier(prev && prev.tier), summaryError: q.summaryError && /verify/i.test(q.summaryError) ? 'Google asks to verify this account' : q.summaryError ? 'service error' : undefined };
+        await this.persistQuotas();
+        log(`quota ok for ${email} via ${q.source}: ${q.buckets.length} buckets in ${Date.now() - t0}ms`);
+        if (q.windowNames && q.windowNames.length) log('summary windows: ' + q.windowNames.join(' ; '));
+        return true;
+      } catch (e) {
+        log(`local quota attempt ${i + 1} failed: ${e.message}`);
+        if (/agy language-server port not found|csrf token not found/i.test(e.message)) return false;
+        if (/agy reports /.test(e.message)) {
+          await this.syncLive({ autoSave: true });
+          if (this.liveEmail && this.liveEmail !== email) return false;
+        }
+        if (i >= retries) return false;
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+  }
+
+  /** Refresh the active account: Google Code Assist cloud-first, with fast local agy fallback. */
+  async refreshQuota({ retries = 0, forceTier = false } = {}) {
+    if (this.quotaBusy || !this.liveEmail) return false;
+    this.quotaBusy = true;
+    this._lastActiveAttemptAt = Date.now();
+    this.tree.refresh();
     const email = this.liveEmail;
     try {
-      for (let i = 0; ; i++) {
-        try {
-          const t0 = Date.now();
-          const ep = await quota.locate(this.bridge, process.pid);
-          const q = await quota.fetchQuota(ep);
-          if (q.email && q.email.toLowerCase() !== email) throw new Error(`agy reports ${q.email}, expected ${email}`);
-          // missing the Gemini or the Claude group: ask Google directly, which normally returns all four
-          if (!quota.complete(q.buckets) && await this.cloudQuota(email)) {
-            log(`local summary incomplete (${q.summaryError || q.source}); used Google directly for ${email}`);
-            break;
-          }
-          const prev = this.quotas[email];
-          // an incomplete reading never replaces a complete one (the panel would lose rows)
-          const win = (bs) => (bs || []).some((b) => b.kind === 'window');
-          const keepPrev = prev && ((!win(q.buckets) && win(prev.buckets)) || (!quota.complete(q.buckets) && quota.complete(prev.buckets)));
-          this.quotas[email] = keepPrev
-            ? { ...prev, stale: true }   // keep the last good 5h/7d reading
-            : { fetchedAt: Date.now(), buckets: q.buckets, tier: quota.cleanTier(q.tier) || quota.cleanTier(prev && prev.tier), summaryError: q.summaryError && /verify/i.test(q.summaryError) ? 'Google asks to verify this account' : q.summaryError ? 'service error' : undefined };
-          await this.ctx.globalState.update(QUOTA_KEY, this.quotas);
-          log(`quota ok for ${email} via ${q.source}: ${q.buckets.length} buckets in ${Date.now() - t0}ms`);
-          if (q.windowNames && q.windowNames.length) log('summary windows: ' + q.windowNames.join(' ; '));
-          break;
-        } catch (e) {
-          log(`quota attempt ${i + 1} failed: ${e.message}`);
-          if (/agy reports /.test(e.message)) { this.quotaBusy = false; await this.syncLive({ autoSave: true }); this.quotaBusy = true; if (this.liveEmail && this.liveEmail !== email) break; }
-          if (i >= retries) break;
-          await new Promise((r) => setTimeout(r, 3000));
-        }
-      }
-    } finally { this.quotaBusy = false; }
-    this.renderStatus(); this.tree.refresh(); this.scheduleResetRefresh();
+      const ok = await this.cloudQuota(email, { forceTier, updateHealth: true, persist: true });
+      if (ok) return true;
+      return await this.localQuota(email, { retries: Math.min(retries, 1) });
+    } finally {
+      this.quotaBusy = false;
+      this.renderStatus();
+      this.tree.refresh();
+      this.scheduleResetRefresh();
+    }
   }
 
   /** Own Google OAuth with an account chooser. Saves the account only; the live credential is untouched. */
@@ -619,7 +856,7 @@ class App {
    */
   async addViaAgyCode() {
     const cp = require('child_process');
-    const agyExe = path.join(require('os').homedir(), '.gemini', 'bin', 'agy.exe');
+    const agyExe = oauth.agyExePath();
     this.addCts = new vscode.CancellationTokenSource();
     let child, before = null, cleared = false;
     const cancelled = () => this.addCts && this.addCts.token.isCancellationRequested;
@@ -627,7 +864,7 @@ class App {
     try {
       before = await this.readLive();
       if (before && before.email) {
-        if (await this.store.update(before.email, { userName: before.userName, blobBase64: before.blobBase64, persist: before.persist })) {
+        if (await this.store.updateCredential(before.email, { userName: before.userName, blobBase64: before.blobBase64, persist: before.persist })) {
           const chk = await this.store.getRecord(before.email);
           if (!chk || chk.blobBase64 !== before.blobBase64) throw new Error('Could not back up the current account; nothing was changed.');
         }
@@ -647,17 +884,24 @@ class App {
       // agy gives up after a hard 60s, so do not wait for manual pasting: take the code straight from the clipboard.
       const baseline = ((await vscode.env.clipboard.readText().catch(() => '')) || '').trim();
       const boxCts = new vscode.CancellationTokenSource();
-      const code = await new Promise((resolve) => {
-        const iv = setInterval(async () => {
-          try {
-            const t = ((await vscode.env.clipboard.readText()) || '').trim();
-            if (t !== baseline && /^4\/[A-Za-z0-9._~-]{20,}$/.test(t)) { clearInterval(iv); resolve(t); }
-          } catch { /* ignore */ }
-        }, 300);
-        vscode.window.showInputBox({ title: 'Antigravity sign-in', prompt: 'Pick the account in the browser and click Copy on the code page - it is picked up automatically. (Or paste it here. agy allows only 60s.)', ignoreFocusOut: true }, boxCts.token)
-          .then((v) => { clearInterval(iv); resolve(v && v.trim()); });
-      });
-      boxCts.cancel();
+      const cancelBox = this.addCts.token.onCancellationRequested(() => boxCts.cancel());
+      let code;
+      try {
+        code = await new Promise((resolve) => {
+          const iv = setInterval(async () => {
+            try {
+              const t = ((await vscode.env.clipboard.readText()) || '').trim();
+              if (t !== baseline && /^4\/[A-Za-z0-9._~-]{20,}$/.test(t)) { clearInterval(iv); resolve(t); }
+            } catch { /* ignore */ }
+          }, 300);
+          vscode.window.showInputBox({ title: 'Antigravity sign-in', prompt: 'Pick the account in the browser and click Copy on the code page - it is picked up automatically. (Or paste it here. agy allows only 60s.)', ignoreFocusOut: true }, boxCts.token)
+            .then((v) => { clearInterval(iv); resolve(v && v.trim()); });
+        });
+      } finally {
+        cancelBox.dispose();
+        boxCts.cancel();
+        boxCts.dispose();
+      }
       if (!code || cancelled()) throw new Error('cancelled');
       child.stdin.write(code.trim() + String.fromCharCode(10));
       let after = null;
@@ -686,7 +930,7 @@ class App {
       }
       this.addCts = null;
       await this.syncLive();
-      this.refreshQuota({ retries: 6 });
+      this.refreshQuota();
     }
   }
 
@@ -728,14 +972,19 @@ class App {
     const cancelled = () => this.addCts.token.isCancellationRequested;
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     const readText = (f) => { try { return fsx.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
+    const parseJson = (s) => { try { return s ? JSON.parse(s) : null; } catch { return null; } };
     let failed = false;
     let exitCode = null;
     const closeSub = vscode.window.onDidCloseTerminal((t) => { if (t === term) exitCode = t.exitStatus ? t.exitStatus.code : -1; });
+    const cancelTermSub = this.addCts.token.onCancellationRequested(() => {
+      try { term.sendText('\x03', false); } catch { /* ignore */ }
+      try { term.dispose(); } catch { /* ignore */ }
+    });
     const logTail = () => readText(urlFile + '.log').split(/\r?\n/).filter((l) => l.trim() && !/^\*+$|^(Windows PowerShell|Start time|Username|RunAs|Configuration|Machine|Host Application|Process ID|PSVersion|PSEdition|PSCompatible|BuildVersion|CLRVersion|WSManStack|PSRemoting|Serialization|Transcript started)/.test(l.trim())).slice(-6).join(' | ');
     const earlyExit = () => {
       if (exitCode === null) return;
-      const r = readText(resultFile);
-      let msg = r ? (JSON.parse(r).error || 'failed') : 'sign-in script exited (code ' + exitCode + ')';
+      const parsed = parseJson(readText(resultFile));
+      let msg = (parsed && parsed.error) || 'sign-in script exited (code ' + exitCode + ')';
       const t = logTail(); if (t) msg += ' — ' + t;
       throw new Error(msg);
     };
@@ -789,12 +1038,15 @@ class App {
         prog.report({ message: 'Signing in…' });
 
         let res = '';
-        for (let i = 0; i < 120 && !res; i++) { await wait(500); res = readText(resultFile); if (!res) earlyExit(); }
-        const r = res ? JSON.parse(res) : { ok: false, error: 'no result from agy-use.ps1' };
+        for (let i = 0; i < 120 && !res && !cancelled(); i++) { await wait(500); res = readText(resultFile); if (!res) earlyExit(); }
+        if (cancelled() && !res) throw new Error('cancelled');
+        const r = parseJson(res) || { ok: false, error: 'no result from agy-use.ps1' };
         if (!r.ok) throw new Error(r.error || 'sign-in failed');
+        this._deletedEmails.delete(r.email);
         this.store.syncFromDisk();
         log('login(terminal): saved ' + r.email);
         vscode.window.showInformationMessage('Signed in: ' + r.email + ' was added to the account list.');
+        this.cloudQuota(r.email, { forceTier: true, updateHealth: true, persist: true }).then(() => this.tree.refresh()).catch(() => {});
       });
     } catch (e) {
       failed = true;
@@ -805,12 +1057,19 @@ class App {
       } else if (e.message === 'cancelled') vscode.window.setStatusBarMessage('Sign-in cancelled', 5000);
       else { log('login(terminal) failed: ' + e.message); vscode.window.showErrorMessage('Sign-in failed: ' + e.message, 'Show details').then((x) => x && term.show()); }
     } finally {
-      // let the script finish restoring the previous account before the console goes away
-      for (let i = 0; i < 40 && !readText(resultFile) && exitCode === null; i++) await wait(500);
+      cancelTermSub.dispose();
+      const wasCancelled = cancelled();
+      if (!wasCancelled && !readText(resultFile) && exitCode === null) {
+        for (let i = 0; i < 10 && !readText(resultFile) && exitCode === null; i++) await wait(500);
+      }
       closeSub.dispose();
-      // never close the console before the script has restored the previous account
-      if (!failed && readText(resultFile)) term.dispose();
-      if (readText(resultFile) || exitCode !== null) { for (const f of [urlFile, resultFile, urlFile + '.log', urlFile + '.verify']) { try { fsx.rmSync(f, { force: true }); } catch { /* ignore */ } } }
+      if (wasCancelled || (!failed && readText(resultFile))) {
+        try { term.dispose(); } catch { /* ignore */ }
+      }
+      const cleanupFiles = wasCancelled || readText(resultFile) || exitCode !== null
+        ? [urlFile, resultFile, urlFile + '.log', urlFile + '.verify']
+        : [urlFile, resultFile, urlFile + '.verify'];
+      for (const f of cleanupFiles) { try { fsx.rmSync(f, { force: true }); } catch { /* ignore */ } }
       this.addCts = null;
       await this.syncLive();
     }
@@ -830,10 +1089,24 @@ class App {
       // 1. never lose the account we are on: save it before agy replaces the credential
       const before = await this.readLive();
       if (before && before.email) {
-        await this.store.update(before.email, { userName: before.userName, blobBase64: before.blobBase64, persist: before.persist });
+        await this.store.updateCredential(before.email, { userName: before.userName, blobBase64: before.blobBase64, persist: before.persist });
       }
       // 2. let agy run its own Google sign-in (browser)
-      const ep = await quota.locate(this.bridge, process.pid);
+      let ep;
+      try {
+        ep = await quota.locate(this.bridge, process.pid);
+      } catch (locErr) {
+        if (/agy language-server port not found/i.test(locErr.message)) {
+          log('login(agy): unavailable on hub-only agy.exe: ' + locErr.message);
+          const pick = await vscode.window.showErrorMessage(
+            'The "agy" login method is unavailable with this hub-only agy.exe. Use the default "terminal" sign-in instead?',
+            'Use terminal sign-in'
+          );
+          if (pick === 'Use terminal sign-in') { await this.addViaTerminal(); }
+          return;
+        }
+        throw locErr;
+      }
       log('login: waiting for browser sign-in');
       await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Waiting for Google sign-in in your browser…' }, () => quota.login(ep, this.addAbort.signal));
       // 3. agy writes the new credential a little after Login returns. Ask agy who it signed in as,
@@ -860,7 +1133,7 @@ class App {
       if (isNew) vscode.window.showInformationMessage('Added ' + after.email + '.');
       else vscode.window.showWarningMessage(after.email + ' is already saved (its sign-in was refreshed). To add a different account, choose "Use another account" on the Google page.');
       await this.syncLive();
-      this.refreshQuota({ retries: 12 });
+      this.refreshQuota();
     } catch (e) {
       if (this.addAbort && this.addAbort.signal.aborted) vscode.window.setStatusBarMessage('Log in cancelled.', 5000);
       else {
@@ -884,15 +1157,45 @@ class App {
     await Promise.all(workers);
   }
 
-  /** 5h/7d quota, subscription tier, and account eligibility straight from Google with its own token. */
-  async cloudQuota(email, { forceTier = false, updateHealth = true, persist = true } = {}) {
+  /** 5h/7d quota, subscription tier, and account eligibility straight from Google (deduplicated per email). */
+  async cloudQuota(email, opts = {}) {
+    const forceTier = !!opts.forceTier;
+    const existing = this._cloudInFlight.get(email);
+    if (existing) {
+      if (!forceTier || existing.forceTier) return existing.promise;
+      await existing.promise.catch(() => false);
+    }
+    const promise = this._runCloudQuota(email, opts);
+    this._cloudInFlight.set(email, { promise, forceTier });
+    try { return await promise; } finally {
+      const cur = this._cloudInFlight.get(email);
+      if (cur && cur.promise === promise) this._cloudInFlight.delete(email);
+    }
+  }
+
+  async _runCloudQuota(email, { forceTier = false, updateHealth = true, persist = true } = {}) {
     const lg = (m) => log(`[cloud ${email}] ${m}`);
+    if (email === this.liveEmail) this._lastActiveAttemptAt = Date.now();
     let latestTier;
     let eligibility = null;
     try {
-      const rec = await this.store.getRecord(email);
+      let rec = await this.store.getRecord(email);
+      const isSaved = !!rec;
+      let liveJson = null;
+      if (email === this.liveEmail) {
+        const live = await this.readLive().catch(() => null);
+        if (live && live.email === email && live.blobBase64) {
+          liveJson = Buffer.from(live.blobBase64, 'base64').toString('utf8');
+          if (!rec) rec = { userName: live.userName || 'antigravity', blobBase64: live.blobBase64, persist: live.persist ?? 2 };
+        }
+      }
       if (!rec) return false;
-      const blob = JSON.parse(freshestJson(email, rec));
+      const freshJsonStr = freshestJson(email, rec, liveJson);
+      const recJsonExp = rec.blobBase64 ? expiryOf(Buffer.from(rec.blobBase64, 'base64').toString('utf8')) : 0;
+      if (expiryOf(freshJsonStr) > recJsonExp) {
+        rec.blobBase64 = Buffer.from(freshJsonStr, 'utf8').toString('base64');
+      }
+      const blob = JSON.parse(freshJsonStr);
       const tok = blob.token || {};
       let access = tok.access_token;
       const exp = tok.expiry ? new Date(tok.expiry).getTime() : 0;
@@ -905,14 +1208,16 @@ class App {
         blob.token = { ...tok, access_token: t.accessToken, refresh_token: t.refreshToken, token_type: 'Bearer', expiry: new Date(Date.now() + t.expiresIn * 1000).toISOString() };
         if (t.idToken) blob.id_token = t.idToken;
         rec.blobBase64 = Buffer.from(JSON.stringify(blob), 'utf8').toString('base64');
-        await this.store.update(email, rec);
+        if (isSaved) await this.store.update(email, rec);
         lg('token refreshed');
       };
       if (!access || exp - Date.now() < 120000) await refreshAccess();
 
       // Plan name + eligibility: ask loadCodeAssist on explicit Check/Check all, or once a day, or if project is missing
+      let attemptedLoadProject = false;
       if (rec.tier && !quota.cleanTier(rec.tier)) rec.tier = undefined;
       if (forceTier || !rec.tier || !rec.tierAt || !rec.project || Date.now() - rec.tierAt > 86400000) {
+        attemptedLoadProject = true;
         let lp = await cloud.loadProject(access, lg);
         if (lp.status === 401 && !refreshed && tok.refresh_token) {
           await refreshAccess();
@@ -928,21 +1233,21 @@ class App {
         if (lt) { rec.tier = lt; rec.tierAt = Date.now(); latestTier = lt; }
         if (lp.project && lp.project !== rec.project) rec.project = lp.project;
         if (lp.eligibility) eligibility = lp.eligibility;
-        await this.store.update(email, rec);
+        if (isSaved) await this.store.update(email, rec);
       }
 
       let r;
       try {
-        r = await cloud.fetchSummary(access, rec.project, lg);
+        r = await cloud.fetchSummary(access, rec.project, lg, { skipLoadProject: attemptedLoadProject });
       } catch (e) {
         if (e && e.status === 401 && !refreshed && tok.refresh_token) {
           await refreshAccess();
-          r = await cloud.fetchSummary(access, rec.project, lg);
+          r = await cloud.fetchSummary(access, rec.project, lg, { skipLoadProject: attemptedLoadProject });
         } else {
           throw e;
         }
       }
-      if (r.project && r.project !== rec.project) { rec.project = r.project; await this.store.update(email, rec); }
+      if (r.project && r.project !== rec.project) { rec.project = r.project; if (isSaved) await this.store.update(email, rec); }
       if (r.eligibility) eligibility = r.eligibility;
       const tier = latestTier || quota.cleanTier(r.tier) || quota.cleanTier(rec.tier);
       const s = quota.parseSummary(r.raw);
@@ -961,8 +1266,8 @@ class App {
           : { ok: true, at: Date.now() };
       }
       if (persist) {
-        await this.ctx.globalState.update(QUOTA_KEY, this.quotas);
-        if (updateHealth) await this.ctx.globalState.update(HEALTH_KEY, this.health);
+        await this.persistQuotas();
+        if (updateHealth) await this.persistHealth();
       }
       return true;
     } catch (e) {
@@ -985,8 +1290,8 @@ class App {
         else this.health[email] = { ok: false, reason: e.message.slice(0, 32), at: Date.now() };
       }
       if (persist) {
-        await this.ctx.globalState.update(QUOTA_KEY, this.quotas);
-        if (updateHealth) await this.ctx.globalState.update(HEALTH_KEY, this.health);
+        await this.persistQuotas();
+        if (updateHealth) await this.persistHealth();
       }
       return false;
     }
@@ -1000,18 +1305,22 @@ class App {
     this.tree.refresh();
     try {
       const ok = await this.cloudQuota(email, { forceTier: true, updateHealth: true, persist: true });
-      if (!ok && email === this.liveEmail) await this.refreshQuota({ retries: 1 });
+      if (!ok && email === this.liveEmail) await this.localQuota(email, { retries: 0 });
     } finally {
       if (this.health[email]) delete this.health[email].testing;
-      await this.ctx.globalState.update(HEALTH_KEY, this.health);
+      await this.persistHealth();
       this.renderStatus();
       this.tree.refresh();
+      this.scheduleStatus({ force: true });
+      this.scheduleResetRefresh();
     }
   }
 
   /** Fast concurrent check of every saved account (quota + plan tier + verification/eligibility). */
   async checkAll() {
     if (this._checkAllPromise) { this.tree.refresh(); return this._checkAllPromise; }
+    if (this.wakingAll || this._wakeAllPromise) { vscode.window.showWarningMessage('Wake all is in progress.'); this.tree.refresh(); return; }
+    this.checkingAll = true;
     const run = (async () => {
       const t0 = Date.now();
       const list = this.store.list().slice();
@@ -1028,23 +1337,25 @@ class App {
         await this.mapConcurrent(freshList, 5, async (a) => {
           try {
             const ok = await this.cloudQuota(a.email, { forceTier: true, updateHealth: true, persist: false });
-            if (!ok && a.email === this.liveEmail) await this.refreshQuota({ retries: 0 });
+            if (!ok && a.email === this.liveEmail) await this.localQuota(a.email, { retries: 0 });
           } finally {
             if (this.health[a.email]) delete this.health[a.email].testing;
             if (this.checkProgress) this.checkProgress.done++;
             this.tree.refresh();
           }
         });
-        await this.ctx.globalState.update(QUOTA_KEY, this.quotas);
-        await this.ctx.globalState.update(HEALTH_KEY, this.health);
+        await this.persistQuotas();
+        await this.persistHealth();
         this.lastOthersRefreshAt = Date.now();
         log(`checkAll: finished ${freshList.length} account(s) in ${Date.now() - t0}ms`);
       } finally {
         for (const k of Object.keys(this.health)) delete this.health[k].testing;
         this.checkProgress = null;
+        this.checkingAll = false;
         this._checkAllPromise = null;
         this.renderStatus();
         this.tree.refresh();
+        this.scheduleStatus({ force: true });
         this.scheduleResetRefresh();
       }
     })();
@@ -1052,16 +1363,28 @@ class App {
     return run;
   }
 
-  /** Refresh one account: the live one through local agy, the others straight from Google. */
+  /** Refresh one account: the live one via cloud-first (with local fallback), the others straight from Google. */
   async refreshOne(email) {
-    if (email === this.liveEmail) { await this.refreshQuota({ retries: 1 }); }
-    else { this.othersBusy = true; this.tree.refresh(); try { await this.cloudQuota(email, { forceTier: false, updateHealth: true }); } finally { this.othersBusy = false; } }
+    if (email === this.liveEmail) {
+      await this.refreshQuota();
+      return;
+    }
+    this.othersBusy = true;
     this.tree.refresh();
+    try {
+      await this.cloudQuota(email, { forceTier: false, updateHealth: true });
+    } finally {
+      this.othersBusy = false;
+      this.renderStatus();
+      this.tree.refresh();
+      this.scheduleResetRefresh();
+    }
   }
 
   /** Quota of every saved account except the live one, queried concurrently with bounded parallelism. */
-  async refreshOthers() {
-    if (this.othersBusy || this._checkAllPromise) return;
+  async refreshOthers({ force = false } = {}) {
+    if (this.othersBusy || this.checkingAll || this._checkAllPromise || this.wakingAll || this._wakeAllPromise) return;
+    if (!force && Date.now() - this.lastOthersRefreshAt < 10000) return;
     this.othersBusy = true; this.tree.refresh();
     try {
       const others = this.store.list().filter((a) => a.email !== this.liveEmail);
@@ -1070,9 +1393,179 @@ class App {
         this.tree.refresh();
       });
       this.lastOthersRefreshAt = Date.now();
-      await this.ctx.globalState.update(QUOTA_KEY, this.quotas);
-      await this.ctx.globalState.update(HEALTH_KEY, this.health);
+      await this.persistQuotas();
+      await this.persistHealth();
     } finally { this.othersBusy = false; this.tree.refresh(); this.scheduleResetRefresh(); }
+  }
+
+  /** Ensure an account's isolated home has a fresh token and copied config before spawning CLI agy. */
+  async prepareHomeForCli(email) {
+    let rec = await this.store.getRecord(email);
+    const isSaved = !!rec;
+    let liveJson = null;
+    if (email === this.liveEmail) {
+      const live = await this.readLive().catch(() => null);
+      if (live && live.email === email && live.blobBase64) {
+        liveJson = Buffer.from(live.blobBase64, 'base64').toString('utf8');
+        if (!rec) rec = { userName: live.userName || 'antigravity', blobBase64: live.blobBase64, persist: live.persist ?? 2 };
+      }
+    }
+    if (!rec) throw new Error('Saved credential not found');
+    let freshStr = freshestJson(email, rec, liveJson);
+    const blob = JSON.parse(freshStr);
+    const tok = blob.token || {};
+    const exp = expiryOf(freshStr);
+    let didRefresh = false;
+    if ((!tok.access_token || exp - Date.now() < 120000) && tok.refresh_token) {
+      const t = await oauth.refresh(tok.refresh_token);
+      blob.token = {
+        ...tok,
+        access_token: t.accessToken,
+        refresh_token: t.refreshToken,
+        token_type: tok.token_type || 'Bearer',
+        expiry: new Date(Date.now() + t.expiresIn * 1000).toISOString(),
+      };
+      if (t.idToken) blob.id_token = t.idToken;
+      freshStr = normalizeJson(JSON.stringify(blob));
+      didRefresh = true;
+      if (isSaved) {
+        await this.store.updateCredential(email, {
+          userName: rec.userName || 'antigravity',
+          blobBase64: Buffer.from(freshStr, 'utf8').toString('base64'),
+          persist: rec.persist ?? 2,
+        });
+      }
+      log(`[wake ${email}] token refreshed`);
+    }
+    syncHomeToken(email, { blobBase64: Buffer.from(freshStr, 'utf8').toString('base64') }, { force: didRefresh });
+    syncHomeConfig(email);
+  }
+
+  /**
+   * Send a tiny 1-word prompt to an account inside its isolated home so Google starts its quota windows,
+   * then refresh its quota from Code Assist.
+   */
+  async wakeAccount(email, { model, persist = true } = {}) {
+    if (!email) return { ok: false, reason: 'No account' };
+    const cfgModel = String(vscode.workspace.getConfiguration('agyAccounts').get('wakeModel', 'gemini-4-hydrogen-low') || '').trim();
+    const useModel = (model && String(model).trim()) || cfgModel || 'gemini-4-hydrogen-low';
+    const agyExe = oauth.agyExePath();
+    if (!fsx.existsSync(agyExe)) throw new Error(`agy.exe not found at ${agyExe}`);
+
+    const home = path.join(HOMES_DIR, email);
+    this.health[email] = { ...(this.health[email] || {}), waking: true };
+    this.tree.refresh();
+    const started = Date.now();
+    try {
+      await this.prepareHomeForCli(email);
+      fsx.mkdirSync(home, { recursive: true });
+      const code = await new Promise((resolve) => {
+        const q = (x) => "'" + String(x).replace(/'/g, "''") + "'";
+        const args = ['-p', '"Reply with one word: ok"', '--model', useModel, '--disable-slash-commands', '--print-timeout', '45s'];
+        const ps = `$p = Start-Process -FilePath ${q(agyExe)} -ArgumentList ${args.map(q).join(',')} -WorkingDirectory ${q(home)} -WindowStyle Hidden -PassThru -Wait; exit $p.ExitCode`;
+        const c = cp.spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', ps], {
+          stdio: ['ignore', 'ignore', 'ignore'],
+          windowsHide: true,
+          cwd: home,
+          env: { ...process.env, USERPROFILE: home, HOME: home, SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0' },
+        });
+        const t = setTimeout(() => { try { cp.execSync('taskkill /PID ' + c.pid + ' /T /F', { stdio: 'ignore' }); } catch { /* ignore */ } }, 60000);
+        c.on('exit', (x) => { clearTimeout(t); resolve(x); });
+        c.on('error', () => { clearTimeout(t); resolve(-1); });
+      });
+      const parsed = readHealthFromLog(email, started);
+      if (code === 0 && !parsed.reason) {
+        await new Promise((r) => setTimeout(r, 1200));
+        await this.cloudQuota(email, { forceTier: false, updateHealth: true, persist: false });
+        log(`[wake ${email}] ok (${useModel}) in ${Date.now() - started}ms`);
+        return { ok: true };
+      }
+      await this.cloudQuota(email, { forceTier: false, updateHealth: false, persist: false });
+      const reason = parsed.reason || `Wake failed (exit ${code})`;
+      if (reason === 'Quota exhausted') {
+        this.health[email] = { ...(this.health[email] || {}), ok: true, at: Date.now() };
+      } else {
+        this.health[email] = { ...parsed, ok: false, reason, exit: code, at: Date.now() };
+      }
+      log(`[wake ${email}] failed (${reason}, exit=${code}) in ${Date.now() - started}ms`);
+      return { ok: false, reason };
+    } catch (e) {
+      const reason = (e && e.message) ? String(e.message).slice(0, 48) : 'Wake error';
+      this.health[email] = { ...(this.health[email] || {}), ok: false, reason, at: Date.now() };
+      log(`[wake ${email}] error: ${e.message}`);
+      return { ok: false, reason };
+    } finally {
+      if (this.health[email]) delete this.health[email].waking;
+      if (persist) {
+        await this.persistQuotas();
+        await this.persistHealth();
+        this.renderStatus();
+        this.tree.refresh();
+        this.scheduleResetRefresh();
+      }
+    }
+  }
+
+  /** Wake every saved account concurrently (3-way) so each account's quota timer starts running. */
+  async wakeAll() {
+    if (this._wakeAllPromise) { this.tree.refresh(); return this._wakeAllPromise; }
+    if (this.busy || this.adding || this.checkingAll || this._checkAllPromise) {
+      vscode.window.showWarningMessage('Another operation is in progress.');
+      return;
+    }
+    this.wakingAll = true;
+    const run = (async () => {
+      const t0 = Date.now();
+      const list = this.store.list().slice();
+      this.wakeProgress = { done: 0, total: list.length };
+      for (const a of list) this.health[a.email] = { ...(this.health[a.email] || {}), waking: true };
+      this.tree.refresh();
+      try {
+        await this.syncLive({ autoSave: true });
+        const freshList = this.store.list().slice();
+        if (!freshList.length) {
+          vscode.window.showInformationMessage('No saved accounts to wake.');
+          return;
+        }
+        this.wakeProgress = { done: 0, total: freshList.length };
+        for (const a of freshList) this.health[a.email] = { ...(this.health[a.email] || {}), waking: true };
+        this.tree.refresh();
+        log(`wakeAll: starting for ${freshList.length} account(s)`);
+        let okCount = 0;
+        const failed = [];
+        await this.mapConcurrent(freshList, 3, async (a) => {
+          try {
+            const res = await this.wakeAccount(a.email, { persist: false });
+            if (res && res.ok) okCount++;
+            else failed.push(`${a.label || a.email}: ${(res && res.reason) || 'failed'}`);
+          } finally {
+            if (this.health[a.email]) delete this.health[a.email].waking;
+            if (this.wakeProgress) this.wakeProgress.done++;
+            this.tree.refresh();
+          }
+        });
+        await this.persistQuotas();
+        await this.persistHealth();
+        this.lastOthersRefreshAt = Date.now();
+        log(`wakeAll: finished ${okCount}/${freshList.length} ok in ${Date.now() - t0}ms`);
+        if (failed.length) {
+          vscode.window.showWarningMessage(`Woke ${okCount}/${freshList.length} accounts. Issues: ${failed.slice(0, 3).join('; ')}`);
+        } else {
+          vscode.window.showInformationMessage(`Woke ${okCount}/${freshList.length} accounts; quotas refreshed.`);
+        }
+      } finally {
+        for (const k of Object.keys(this.health)) delete this.health[k].waking;
+        this.wakeProgress = null;
+        this.wakingAll = false;
+        this._wakeAllPromise = null;
+        this.renderStatus();
+        this.tree.refresh();
+        this.scheduleStatus({ force: true });
+        this.scheduleResetRefresh();
+      }
+    })();
+    this._wakeAllPromise = run;
+    return run;
   }
 
   /**
@@ -1082,7 +1575,7 @@ class App {
   async testAccount(email) {
     const cp = require('child_process');
     const home = path.join(HOMES_DIR, email);
-    const agyExe = path.join('C:/Users', require('os').userInfo().username, '.gemini', 'bin', 'agy.exe');
+    const agyExe = oauth.agyExePath();
     this.health[email] = { ...(this.health[email] || {}), testing: true };
     this.tree.refresh();
     const started = Date.now();
@@ -1103,7 +1596,7 @@ class App {
     if (code === 0 && !this.health[email].reason) this.health[email].ok = true;
     else if (!this.health[email].reason) this.health[email].reason = `Test failed (exit ${code})`;
     log(`test ${email}: ${this.health[email].ok ? 'ok' : this.health[email].reason}`);
-    await this.ctx.globalState.update(HEALTH_KEY, this.health);
+    await this.persistHealth();
     this.tree.refresh();
   }
 
@@ -1118,6 +1611,7 @@ class App {
     await this.store.save(live.email, { userName: live.userName, blobBase64: live.blobBase64, persist: live.persist });
     log(`saved ${live.email}`);
     await this.syncLive();
+    this.scheduleStatus({ force: true });
     vscode.window.showInformationMessage(`Saved ${live.email}.`);
   }
 
@@ -1136,7 +1630,7 @@ class App {
         if (live && live.email === email) { vscode.window.showInformationMessage(`${email} is already in use.`); return; }
         // keep the outgoing account's latest tokens
         if (live && live.email) {
-          await this.store.update(live.email, { userName: live.userName, blobBase64: live.blobBase64, persist: live.persist });
+          await this.store.updateCredential(live.email, { userName: live.userName, blobBase64: live.blobBase64, persist: live.persist });
         }
         lap('captured outgoing');
         const json = freshestJson(email, target);
@@ -1167,7 +1661,8 @@ class App {
     } finally {
       this.busy = false;
       this.switchingTo = null;
-      this.syncLive().then(() => this.refreshQuota({ retries: 12 }));
+      this.scheduleStatus({ force: true });
+      this.syncLive().then(() => this.refreshQuota());
     }
   }
 
@@ -1201,17 +1696,18 @@ function activate(ctx) {
   reg('agyAccounts.switch', () => app.pickAndSwitch());
   reg('agyAccounts.use', (arg) => { const e = emailOf(arg); return e ? app.switchTo(e) : app.pickAndSwitch(); });
   reg('agyAccounts.refresh', () => app.checkAll());
+  reg('agyAccounts.wakeAll', () => app.wakeAll());
   reg('agyAccounts.showLog', () => out.show());
   reg('agyAccounts.remove', async (arg) => {
     const e = emailOf(arg); if (!e) return;
     if ((await vscode.window.showWarningMessage(`Remove saved account ${e}? (Does not sign it out.)`, { modal: true }, 'Remove')) === 'Remove') {
-      await app.store.remove(e); app.tree.refresh();
+      await app.removeAccount(e);
     }
   });
   reg('agyAccounts.rename', async (arg) => {
     const e = emailOf(arg); if (!e) return;
     const label = await vscode.window.showInputBox({ prompt: `Label for ${e}`, value: (app.store.list().find((a) => a.email === e) || {}).label });
-    if (label && label.trim()) { await app.store.rename(e, label.trim()); app.tree.refresh(); }
+    if (label && label.trim()) { await app.store.rename(e, label.trim()); app.scheduleStatus({ force: true }); app.tree.refresh(); }
   });
 
   ctx.subscriptions.push(vscode.window.onDidChangeWindowState((s) => {
@@ -1237,12 +1733,13 @@ function activate(ctx) {
     if (!app.health[a.email]) { const h = readHealthFromLog(a.email); if (!/^(No run log|没有运行记录)$/.test(h.reason || '')) app.health[a.email] = { ...h, ok: !h.reason }; }
   }
   app.store.migrateAll().catch((e) => log('migrateAll failed: ' + e.message))
-    .then(() => app.syncLive({ autoSave: auto })).then(() => app.refreshQuota({ retries: 8 })).then(() => app.refreshOthers());
+    .then(() => app.syncLive({ autoSave: auto })).then(() => app.refreshQuota()).then(() => app.refreshOthers());
   app.setupAutoRefresh();
   // keep the live token valid so a terminal agy never has to refresh it at start-up
-  setTimeout(() => app.keepLiveFresh(), 20000);
-  const fresh = setInterval(() => app.keepLiveFresh(), 10 * 60000);
-  ctx.subscriptions.push({ dispose: () => clearInterval(fresh) });
+  const freshInit = setTimeout(() => app.keepLiveFresh(undefined, { jitter: true }), 20000);
+  const fresh = setInterval(() => app.keepLiveFresh(undefined, { jitter: true }), 10 * 60000);
+  const statusTick = setInterval(() => { if (vscode.window.state.focused) app.renderStatus(); }, 60000);
+  ctx.subscriptions.push({ dispose: () => { clearTimeout(freshInit); clearInterval(fresh); clearInterval(statusTick); } });
 }
 
 function deactivate() { /* disposables handle cleanup */ }

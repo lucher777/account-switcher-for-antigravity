@@ -96,8 +96,9 @@ function Save-Index($accounts) {
     $j = Get-IndexObj
     $j.accounts = @($accounts)
     if ($j.PSObject.Properties.Name -contains 'dismissed') { $j.dismissed = @($j.dismissed | Where-Object { $accounts.email -notcontains $_ }) }
-    [IO.File]::WriteAllText("$f.tmp", ($j | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
-    Move-Item -Force "$f.tmp" $f
+    $tmp = "$f.$PID.$([Guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
+    [IO.File]::WriteAllText($tmp, ($j | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
+    try { Move-Item -Force $tmp $f } finally { if (Test-Path $tmp) { Remove-Item -Force $tmp -ErrorAction SilentlyContinue } }
 }
 function CredFile([string]$email) { Join-Path $store ([uri]::EscapeDataString($email) + '.cred') }
 function HomeOf([string]$email) { Join-Path $homes $email }
@@ -113,8 +114,9 @@ function Write-Record([string]$email, $rec) {
     $bytes = [Text.Encoding]::UTF8.GetBytes(($rec | ConvertTo-Json -Compress -Depth 6))
     $enc = [Security.Cryptography.ProtectedData]::Protect($bytes, $null, 'CurrentUser')
     $f = CredFile $email
-    [IO.File]::WriteAllText("$f.tmp", [Convert]::ToBase64String($enc))
-    Move-Item -Force "$f.tmp" $f
+    $tmp = "$f.$PID.$([Guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
+    [IO.File]::WriteAllText($tmp, [Convert]::ToBase64String($enc))
+    try { Move-Item -Force $tmp $f } finally { if (Test-Path $tmp) { Remove-Item -Force $tmp -ErrorAction SilentlyContinue } }
 }
 function Email-FromJson([string]$json) {
     try {
@@ -171,7 +173,16 @@ function Save-Account([string]$json) {
     $email = Email-FromJson $json
     if (-not $email) { throw '令牌里没有邮箱（id_token 缺失）' }
     $norm = Normalize-Json $json
-    Write-Record $email ([pscustomobject]@{ userName = 'antigravity'; blobBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($norm)); persist = 2 })
+    $existing = Read-Record $email
+    $rec = [pscustomobject]@{ userName = 'antigravity'; blobBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($norm)); persist = 2 }
+    if ($existing) {
+        foreach ($k in 'tier', 'tierAt', 'project') {
+            if ($existing.PSObject.Properties.Name -contains $k -and $null -ne $existing.$k) {
+                $rec | Add-Member -Force NoteProperty $k $existing.$k
+            }
+        }
+    }
+    Write-Record $email $rec
     $idx = @(Get-Index)
     $isNew = -not ($idx | Where-Object { $_.email -eq $email })
     if ($isNew) { $idx += [pscustomobject]@{ email = $email; label = $email; savedAt = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() } }
@@ -250,7 +261,7 @@ if ($Add) {
             $l = "$_"
             if ($UrlFile) {
                 if ($l -match 'https://accounts\.google\.com/o/oauth2/\S+') { [IO.File]::WriteAllText($UrlFile, $Matches[0]) }
-                elseif ($l -match 'https://accounts\.google\.com/signin/continue\S+') { [IO.File]::WriteAllText("$UrlFile.verify", $Matches[0]) }   # Google wants this account verified first
+                elseif ($l -match 'https://accounts\.google\.com/(?:v3/)?signin/continue\S+') { [IO.File]::WriteAllText("$UrlFile.verify", $Matches[0]) }   # Google wants this account verified first
             }
             $l
         }
